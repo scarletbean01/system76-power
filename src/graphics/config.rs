@@ -147,7 +147,31 @@ pub(crate) fn get_prime_discrete() -> Result<String, GraphicsDeviceError> {
 }
 
 pub(crate) fn set_prime_discrete(mode: &str) -> Result<(), GraphicsDeviceError> {
-    fs::write(PRIME_DISCRETE_PATH, mode).map_err(GraphicsDeviceError::PrimeModeWrite)
+    write_atomic(path::Path::new(PRIME_DISCRETE_PATH), mode.as_bytes())
+        .map_err(GraphicsDeviceError::PrimeModeWrite)
+}
+
+/// Replace `path` with `contents` in one step.
+///
+/// The data is written and synced to a temporary file next to `path`, then
+/// renamed over it, so a full disk, an I/O error or a crash leaves the previous
+/// file intact instead of an empty or half-written one.
+pub(crate) fn write_atomic(path: &path::Path, contents: &[u8]) -> io::Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".s76-tmp");
+    let temporary = path::PathBuf::from(temporary);
+
+    let write = || -> io::Result<()> {
+        let mut file =
+            fs::OpenOptions::new().create(true).truncate(true).write(true).open(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)
+    };
+
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&temporary);
+    })
 }
 
 // ── Config writer ─────────────────────────────────────────────────────────────
@@ -175,14 +199,7 @@ pub(crate) fn write_vendor_config(vendor: GraphicsMode) -> Result<(), GraphicsDe
 
     // Configure X server
     if vendor == GraphicsMode::Discrete {
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(get_xorg_conf_path())
-            .map_err(GraphicsDeviceError::XserverConf)?;
-        file.write_all(XORG_CONF_DISCRETE)
-            .and_then(|()| file.sync_all())
+        write_atomic(path::Path::new(get_xorg_conf_path()), XORG_CONF_DISCRETE)
             .map_err(GraphicsDeviceError::XserverConf)?;
     } else if path::Path::new(get_xorg_conf_path()).exists() {
         fs::remove_file(get_xorg_conf_path()).map_err(GraphicsDeviceError::XserverConf)?;
@@ -192,13 +209,6 @@ pub(crate) fn write_vendor_config(vendor: GraphicsMode) -> Result<(), GraphicsDe
     {
         log::info!("Creating {}", MODPROBE_PATH);
 
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(MODPROBE_PATH)
-            .map_err(GraphicsDeviceError::ModprobeFileOpen)?;
-
         let text = match vendor {
             GraphicsMode::Integrated => MODPROBE_INTEGRATED,
             GraphicsMode::Hybrid => MODPROBE_HYBRID,
@@ -206,9 +216,7 @@ pub(crate) fn write_vendor_config(vendor: GraphicsMode) -> Result<(), GraphicsDe
             GraphicsMode::Discrete => MODPROBE_DISCRETE,
         };
 
-        file.write_all(text)
-            .and_then(|()| file.sync_all())
-            .map_err(GraphicsDeviceError::ModprobeFileWrite)?;
+        let mut contents = text.to_vec();
 
         // Power management must be configured depending on whether the system
         // uses S0ix or S3 for suspend.
@@ -229,8 +237,8 @@ pub(crate) fn write_vendor_config(vendor: GraphicsMode) -> Result<(), GraphicsDe
             // Refresh, but that requires already being in hybrid or nvidia
             // graphics mode. In compute mode, it just reports '?'.
 
-            file.write_all(sleep)
-                .and_then(|()| file.sync_all())
+            contents.extend_from_slice(sleep);
+            write_atomic(path::Path::new(MODPROBE_PATH), &contents)
                 .map_err(GraphicsDeviceError::ModprobeFileWrite)?;
 
             for service in
@@ -256,6 +264,9 @@ pub(crate) fn write_vendor_config(vendor: GraphicsMode) -> Result<(), GraphicsDe
                     );
                 }
             }
+        } else {
+            write_atomic(path::Path::new(MODPROBE_PATH), &contents)
+                .map_err(GraphicsDeviceError::ModprobeFileWrite)?;
         }
     }
 
@@ -378,12 +389,7 @@ fn restore_files(files: &[(path::PathBuf, Option<Vec<u8>>)]) -> Vec<String> {
     let mut failures = Vec::new();
     for (path, contents) in files {
         let result = match contents {
-            Some(contents) => fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(path)
-                .and_then(|mut file| file.write_all(contents).and_then(|()| file.sync_all())),
+            Some(contents) => write_atomic(path, contents),
             None => match fs::remove_file(path) {
                 Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(()),
                 other => other,

@@ -18,16 +18,15 @@ pub fn entries<T, F: FnMut(DirEntry) -> T>(path: &Path, mut func: F) -> io::Resu
     Ok(ret)
 }
 
+/// Write a value that implements `Display` to a file, reporting failure.
+pub fn try_write_value<V: Display>(path: &str, value: V) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    write!(file, "{}", value)
+}
+
 /// Write a value that implements `Display` to a file
 pub fn write_value<V: Display>(path: &str, value: V) {
-    let write_to_file = |path, value| -> io::Result<()> {
-        let mut file = File::create(path)?;
-        write!(file, "{}", value)?;
-
-        Ok(())
-    };
-
-    if let Err(why) = write_to_file(path, value) {
+    if let Err(why) = try_write_value(path, value) {
         log::warn!("failed to set value in {}: {}", path, why);
     }
 }

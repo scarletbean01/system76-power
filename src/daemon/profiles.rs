@@ -168,20 +168,35 @@ pub fn apply(profile: Profile, config: &Config, set_brightness: bool) -> Vec<Pro
         }
     }
 
-    // CPU frequency scaling: governor, EPP, frequency cap and boost.
-    crate::cpufreq::set(profile, settings.cpu_max_percent, &config.cpu.battery_epp);
-
     // Intel P-State values, if they exist.
-    catch!(
-        errors,
+    let intel_pstate = || {
         pstate_values(
             PStateValues::default()
                 .hwp_dynamic_boost(settings.turbo)
                 .min_perf_pct(0)
                 .max_perf_pct(settings.pstate_max_perf_pct)
-                .no_turbo(!settings.turbo)
+                .no_turbo(!settings.turbo),
         )
-    );
+    };
+
+    // CPU frequency scaling: governor, EPP, frequency cap and boost.
+    let cpufreq = || {
+        crate::cpufreq::set(profile, settings.cpu_max_percent, &config.cpu.battery_epp)
+            .map_err(ProfileError::Cpu)
+    };
+
+    // The frequency cap is a share of `cpuinfo_max_freq`, which intel_pstate
+    // lowers to the non-turbo frequency while `no_turbo` is set. It must be
+    // computed while turbo is allowed: after allowing it when a profile turns
+    // turbo on (or the CPU stays capped at the non-turbo frequency), before
+    // forbidding it when a profile turns turbo off (or the cap shrinks twice).
+    if settings.turbo {
+        catch!(errors, intel_pstate());
+        catch!(errors, cpufreq());
+    } else {
+        catch!(errors, cpufreq());
+        catch!(errors, intel_pstate());
+    }
 
     // PCI device runtime PM (may cause issues on certain systems, hence opt-out).
     if config.pci.runtime_pm {

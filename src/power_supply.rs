@@ -5,7 +5,8 @@
 //! AC power detection and monitoring
 //!
 //! The power source is read from `/sys/class/power_supply`, the same way upower does it: the
-//! system is on AC when any external supply (`Mains`, or `USB` for USB-C PD chargers) is online.
+//! system is on AC when any external supply (`Mains`, or one of the `USB*` types for USB-C PD
+//! chargers) is online.
 //! Changes are picked up from kernel uevents on a Netlink socket and passed to the daemon over a
 //! channel, which drives automatic profile switching.
 
@@ -49,9 +50,6 @@ pub enum PowerSource {
 /// Why [`monitor_channel`] stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum MonitorError {
-    /// The system has no battery, so there is nothing to switch between. Not worth retrying.
-    #[error("no system battery found, AC/battery auto-switching does not apply")]
-    Unavailable,
     /// The uevent socket failed. Retrying with a fresh socket may succeed.
     #[error("netlink uevent socket: {0}")]
     Socket(#[from] io::Error),
@@ -88,7 +86,7 @@ impl Snapshot {
             }
 
             match read_attr(&supply, "type").as_deref() {
-                Some("Mains" | "USB") => {
+                Some(kind) if is_external_supply(kind) => {
                     // `online` is 0 when offline, 1 or 2 when online (fixed / programmable).
                     if let Some(online) =
                         read_attr(&supply, "online").and_then(|v| v.parse::<u8>().ok())
@@ -117,6 +115,13 @@ impl Snapshot {
         snapshot
     }
 
+    /// Whether battery uevents can change the power source.
+    ///
+    /// They are the only signal when no adapter is exposed, and the only way to notice a
+    /// battery appearing when none is present yet. Otherwise they are skipped: batteries emit
+    /// one on every capacity change.
+    fn watch_batteries(&self) -> bool { !self.adapter_present || !self.battery_present }
+
     fn power_source(&self) -> Option<PowerSource> {
         if self.adapter_online {
             return Some(PowerSource::AC);
@@ -138,6 +143,14 @@ impl Snapshot {
             None
         }
     }
+}
+
+/// Whether a power supply `type` is an external source that can power the system.
+///
+/// Besides `Mains` and `USB`, drivers report chargers as `USB_PD`, `USB_C`, `USB_DCP`, … and
+/// docks or pads as `Wireless`.
+fn is_external_supply(kind: &str) -> bool {
+    kind == "Mains" || kind == "Wireless" || kind.starts_with("USB")
 }
 
 fn read_attr(supply: &Path, attr: &str) -> Option<String> {
@@ -165,37 +178,30 @@ pub fn get_power_source() -> Option<PowerSource> {
 ///
 /// # Errors
 ///
-/// [`MonitorError::Unavailable`] when the system has no battery (do not retry), or
 /// [`MonitorError::Socket`] when the Netlink socket fails (a retry may succeed).
 pub async fn monitor_channel(
     tx: &UnboundedSender<PowerSource>,
     last_sent: &mut Option<PowerSource>,
 ) -> Result<(), MonitorError> {
-    let snapshot = Snapshot::read(Path::new(POWER_SUPPLY_DIR));
-    if !snapshot.battery_present {
-        return Err(MonitorError::Unavailable);
-    }
-    // Battery uevents only matter when no adapter is exposed and the battery status is the
-    // only signal. Otherwise they are skipped: batteries emit one on every capacity change.
-    let watch_batteries = !snapshot.adapter_present;
-
     // Bind before reading the state, so a change in between is still seen as a uevent.
     let socket = AsyncFd::new(open_uevent_socket()?)?;
-    log::info!("Monitoring power supply uevents (watching batteries: {})", watch_batteries);
-
-    if !publish(tx, last_sent, get_power_source()) {
-        return Ok(());
-    }
+    log::info!("Monitoring power supply uevents");
 
     let mut buffer = [0u8; UEVENT_BUFFER_SIZE];
     loop {
-        if !drain(&socket, &mut buffer, watch_batteries).await? {
-            continue;
-        }
-        settle(&socket, &mut buffer, watch_batteries).await?;
-        if !publish(tx, last_sent, get_power_source()) {
+        let snapshot = Snapshot::read(Path::new(POWER_SUPPLY_DIR));
+        let source = snapshot.power_source();
+        log::debug!("Power supply snapshot: {:?} -> {:?}", snapshot, source);
+        if !publish(tx, last_sent, source) {
             return Ok(());
         }
+
+        // Supplies come and go (a battery that probes late, a USB-C charger whose node only
+        // exists while plugged in), so this is decided again after every change.
+        let watch_batteries = snapshot.watch_batteries();
+
+        while !drain(&socket, &mut buffer, watch_batteries).await? {}
+        settle(&socket, &mut buffer, watch_batteries).await?;
     }
 }
 
@@ -208,7 +214,8 @@ fn publish(
     current: Option<PowerSource>,
 ) -> bool {
     let Some(current) = current else {
-        log::warn!("Could not determine the power source from sysfs");
+        // Normal on a desktop, or until a battery has been probed.
+        log::debug!("Could not determine the power source from sysfs");
         return true;
     };
     if *last_sent == Some(current) {
@@ -413,6 +420,33 @@ mod tests {
             &[("ADP0", MAINS_OFFLINE), ("ucsi-source-psy-1", USB_ONLINE), ("BAT0", BATTERY_CHARGING)],
         );
         assert_eq!(sysfs.power_source(), Some(PowerSource::AC));
+    }
+
+    /// An online `USB_PD` supply wins over an idle `USB` port, as with any other adapter.
+    #[test]
+    fn usb_pd_charger_types_are_adapters() {
+        let sysfs = FakeSysfs::new(
+            "usb-pd",
+            &[
+                ("ucsi-source-psy-1", USB_OFFLINE),
+                ("pd-charger", &[("type", "USB_PD"), ("online", "1")]),
+                ("BAT0", BATTERY_CHARGING),
+            ],
+        );
+        assert_eq!(sysfs.power_source(), Some(PowerSource::AC));
+    }
+
+    #[test]
+    fn battery_events_matter_without_an_adapter_or_a_battery() {
+        let watch = |name: &str, supplies: &[(&str, &[(&str, &str)])]| {
+            Snapshot::read(&FakeSysfs::new(name, supplies).0).watch_batteries()
+        };
+
+        assert!(!watch("watch-both", &[("ADP0", MAINS_ONLINE), ("BAT0", BATTERY_CHARGING)]));
+        // The charger's node is gone: only the battery can tell what happens next.
+        assert!(watch("watch-battery-only", &[("BAT0", BATTERY_CHARGING)]));
+        // No battery yet: its arrival is a battery uevent.
+        assert!(watch("watch-no-battery", &[("ADP0", MAINS_ONLINE)]));
     }
 
     #[test]

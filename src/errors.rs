@@ -15,6 +15,8 @@ pub enum ProfileError {
     PState(#[from] PStateError),
     #[error("failed to set scsi host profiles: {0}")]
     ScsiHost(#[from] ScsiHostError),
+    #[error("failed to set CPU frequency policy: {0}")]
+    Cpu(String),
     #[error("failed to set AMD SMU limits: {0}")]
     Ryzenadj(#[from] RyzenadjError),
 }

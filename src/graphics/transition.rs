@@ -213,8 +213,12 @@ pub(crate) fn plan_transition(
 
 /// NVIDIA driver modules unloaded on teardown, in unload order (dependents
 /// first), as named in `/proc/modules`.
+///
+/// `nouveau` is included: it drives the same GPU, and `LiveState::probe` and
+/// `Graphics::get_vendor` both count it, so a teardown that left it loaded
+/// would report an integrated mode the next query contradicts.
 pub(crate) const NVIDIA_MODULES: &[&str] =
-    &["nvidia_drm", "nvidia_modeset", "nvidia_uvm", "nvidia"];
+    &["nvidia_drm", "nvidia_modeset", "nvidia_uvm", "nvidia", "nouveau"];
 
 /// Trait abstracting hardware, systemd, kernel module, and filesystem side-effects.
 pub(crate) trait SwitchOps {

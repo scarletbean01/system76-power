@@ -224,13 +224,23 @@ struct PendingRefresh {
 
 type RefreshResult = Result<Result<(), crate::errors::DisplayError>, tokio::task::JoinError>;
 
+/// Held while a display tool runs, so display changes apply one at a time and
+/// in the order they were decided: a slow, superseded change can never land
+/// after a newer one.
+///
+/// Lock order: the daemon lock, if held at all, is taken first. Nothing may
+/// wait for the daemon lock while holding this one.
+static DISPLAY_OPS: Mutex<()> = Mutex::const_new(());
+
 /// Runs the (blocking) refresh-rate change off the async runtime.
 async fn run_set_refresh_rate(hz: u32) -> RefreshResult {
+    let _serialized = DISPLAY_OPS.lock().await;
     tokio::task::spawn_blocking(move || crate::display::set_refresh_rate(hz)).await
 }
 
 /// Runs the (blocking) display-mode change off the async runtime.
 async fn run_set_display_mode(mode_spec: crate::config::ModeSpec) -> Result<(), String> {
+    let _serialized = DISPLAY_OPS.lock().await;
     match tokio::task::spawn_blocking(move || crate::display::set_display_mode(&mode_spec)).await {
         Ok(result) => result.map_err(|why| why.to_string()),
         Err(why) => Err(format!("display mode change panicked: {}", why)),
@@ -242,14 +252,25 @@ async fn run_set_display_mode(mode_spec: crate::config::ModeSpec) -> Result<(), 
 ///
 /// This talks to tools in the user's session, which that user can stall, so
 /// it runs in its own task and the daemon lock is released while a tool runs:
-/// neither fan control nor profile requests ever wait on a user's session.
+/// fan control never waits on a user's session, and a profile request waits
+/// at most for the one (time-limited) tool already running.
 async fn display_poll_loop(daemon: Arc<Mutex<PowerDaemon>>) {
     while CONTINUE.load(Ordering::SeqCst) {
         sleep(Duration::from_millis(1000)).await;
 
-        let Some(due) = daemon.lock().await.due_refresh() else { continue };
+        // Every other display change is made by a task holding the daemon
+        // lock, so the display lock is free here and taking it under the
+        // daemon lock (the documented order) does not wait. From then on, a
+        // newer change queues behind this one instead of racing it.
+        let (due, serialized) = {
+            let mut daemon = daemon.lock().await;
+            let Some(due) = daemon.due_refresh() else { continue };
+            (due, DISPLAY_OPS.lock().await)
+        };
 
-        let result = run_set_refresh_rate(due.hz).await;
+        let result =
+            tokio::task::spawn_blocking(move || crate::display::set_refresh_rate(due.hz)).await;
+        drop(serialized);
 
         let mut daemon = daemon.lock().await;
         // Only record the outcome if nothing rescheduled or cancelled this
@@ -578,24 +599,26 @@ impl System76Power {
     }
 }
 
+// Every handler takes `&self`: zbus then runs them under a shared lock, so a
+// call waiting on the user (a polkit prompt) does not hold up the others.
 #[zbus::dbus_interface(name = "com.system76.PowerDaemon")]
 impl System76Power {
     async fn battery(
-        &mut self,
+        &self,
         #[zbus(signal_context)] context: zbus::SignalContext<'_>,
     ) -> zbus::fdo::Result<()> {
         self.switch_profile(&context, Profile::Battery).await
     }
 
     async fn balanced(
-        &mut self,
+        &self,
         #[zbus(signal_context)] context: zbus::SignalContext<'_>,
     ) -> zbus::fdo::Result<()> {
         self.switch_profile(&context, Profile::Balanced).await
     }
 
     async fn performance(
-        &mut self,
+        &self,
         #[zbus(signal_context)] context: zbus::SignalContext<'_>,
     ) -> zbus::fdo::Result<()> {
         self.switch_profile(&context, Profile::Performance).await
@@ -607,7 +630,7 @@ impl System76Power {
     }
 
     #[dbus_interface(out_args("required"))]
-    async fn get_external_displays_require_dgpu(&mut self) -> zbus::fdo::Result<bool> {
+    async fn get_external_displays_require_dgpu(&self) -> zbus::fdo::Result<bool> {
         let g = self.lock_graphics()?;
         g.get_external_displays_require_dgpu().map_err(zbus_error_from_display)
     }
@@ -629,7 +652,7 @@ impl System76Power {
     }
 
     async fn set_graphics(
-        &mut self,
+        &self,
         #[zbus(connection)] connection: &zbus::Connection,
         #[zbus(header)] header: zbus::MessageHeader<'_>,
         vendor: &str,
@@ -663,7 +686,7 @@ impl System76Power {
     /// dGPU (e.g. oryp*, addw*, serw*) will return an error — use `SetGraphics`
     /// on those systems and reboot instead.
     async fn set_graphics_runtime(
-        &mut self,
+        &self,
         #[zbus(signal_context)] ctx: zbus::SignalContext<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
         #[zbus(header)] header: zbus::MessageHeader<'_>,
@@ -908,25 +931,25 @@ impl System76Power {
     }
 
     #[dbus_interface(out_args("desktop"))]
-    async fn get_desktop(&mut self) -> zbus::fdo::Result<bool> {
+    async fn get_desktop(&self) -> zbus::fdo::Result<bool> {
         let g = self.lock_graphics()?;
         Ok(g.is_desktop())
     }
 
     #[dbus_interface(out_args("switchable"))]
-    async fn get_switchable(&mut self) -> zbus::fdo::Result<bool> {
+    async fn get_switchable(&self) -> zbus::fdo::Result<bool> {
         let g = self.lock_graphics()?;
         Ok(g.can_switch())
     }
 
     #[dbus_interface(out_args("power"))]
-    async fn get_graphics_power(&mut self) -> zbus::fdo::Result<bool> {
+    async fn get_graphics_power(&self) -> zbus::fdo::Result<bool> {
         let g = self.lock_graphics()?;
         g.get_power().map_err(zbus_error_from_display)
     }
 
     async fn set_graphics_power(
-        &mut self,
+        &self,
         #[zbus(connection)] connection: &zbus::Connection,
         #[zbus(header)] header: zbus::MessageHeader<'_>,
         power: bool,
@@ -939,7 +962,7 @@ impl System76Power {
     }
 
     async fn auto_graphics_power(
-        &mut self,
+        &self,
         #[zbus(connection)] connection: &zbus::Connection,
         #[zbus(header)] header: zbus::MessageHeader<'_>,
     ) -> zbus::fdo::Result<()> {
@@ -948,12 +971,12 @@ impl System76Power {
     }
 
     #[dbus_interface(out_args("start", "end"))]
-    async fn get_charge_thresholds(&mut self) -> zbus::fdo::Result<(u8, u8)> {
+    async fn get_charge_thresholds(&self) -> zbus::fdo::Result<(u8, u8)> {
         get_charge_thresholds().map_err(zbus_error_from_display)
     }
 
     async fn set_charge_thresholds(
-        &mut self,
+        &self,
         #[zbus(connection)] connection: &zbus::Connection,
         #[zbus(header)] header: zbus::MessageHeader<'_>,
         thresholds: (u8, u8),
@@ -963,7 +986,7 @@ impl System76Power {
     }
 
     #[dbus_interface(out_args("profiles"))]
-    async fn get_charge_profiles(&mut self) -> zbus::fdo::Result<Vec<ChargeProfile>> {
+    async fn get_charge_profiles(&self) -> zbus::fdo::Result<Vec<ChargeProfile>> {
         Ok(get_charge_profiles())
     }
 
@@ -1266,7 +1289,7 @@ pub async fn daemon() -> anyhow::Result<()> {
     };
 
     let daemon = Arc::new(Mutex::new(daemon));
-    let mut system76_daemon = System76Power {
+    let system76_daemon = System76Power {
         daemon: daemon.clone(),
         graphics,
         switch_in_progress,
@@ -1364,10 +1387,6 @@ pub async fn daemon() -> anyhow::Result<()> {
                 Ok(()) => {
                     // Channel closed cleanly (receiver dropped) — no point retrying.
                     log::info!("AC power monitoring stopped (channel closed)");
-                    break;
-                }
-                Err(e @ crate::power_supply::MonitorError::Unavailable) => {
-                    log::info!("AC power monitoring disabled: {}", e);
                     break;
                 }
                 Err(e) => {

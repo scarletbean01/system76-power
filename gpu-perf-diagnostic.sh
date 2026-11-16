@@ -9,6 +9,17 @@ set -euo pipefail
 # Output file
 OUTPUT_FILE="${1:-gpu-perf-diagnostic-$(date +%Y%m%d-%H%M%S).txt}"
 
+# Open the report once and keep writing to that descriptor. The file must not
+# exist yet: with noclobber the shell creates it exclusively, so a symlink
+# planted at this path (this script is often run with sudo) is never followed,
+# and replacing the path later cannot redirect the output.
+set -o noclobber
+if ! exec 3> "$OUTPUT_FILE"; then
+    echo "Cannot create $OUTPUT_FILE (it must not already exist)" >&2
+    exit 1
+fi
+set +o noclobber
+
 # Colors for terminal output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -18,19 +29,19 @@ NC='\033[0m' # No Color
 
 # Helper function to print and log
 log() {
-    echo -e "$1" | tee -a "$OUTPUT_FILE"
+    echo -e "$1" | tee -a /dev/fd/3
 }
 
 log_header() {
-    echo "" | tee -a "$OUTPUT_FILE"
-    echo "==================================================" | tee -a "$OUTPUT_FILE"
-    echo "$1" | tee -a "$OUTPUT_FILE"
-    echo "==================================================" | tee -a "$OUTPUT_FILE"
+    echo "" | tee -a /dev/fd/3
+    echo "==================================================" | tee -a /dev/fd/3
+    echo "$1" | tee -a /dev/fd/3
+    echo "==================================================" | tee -a /dev/fd/3
 }
 
 log_section() {
-    echo "" | tee -a "$OUTPUT_FILE"
-    echo "### $1 ###" | tee -a "$OUTPUT_FILE"
+    echo "" | tee -a /dev/fd/3
+    echo "### $1 ###" | tee -a /dev/fd/3
 }
 
 # Function to safely read sysfs files
@@ -323,11 +334,11 @@ fi
 log_section "MEMORY & SWAP"
 
 log "Memory Info (affects integrated GPU):"
-free -h | tee -a "$OUTPUT_FILE"
+free -h | tee -a /dev/fd/3
 
 log ""
 log "Active Swap Devices:"
-swapon --show 2>/dev/null | tee -a "$OUTPUT_FILE" || log "  No swap active"
+swapon --show 2>/dev/null | tee -a /dev/fd/3 || log "  No swap active"
 
 # Check for zswap/zram
 if [ -d /sys/module/zswap ]; then
@@ -364,12 +375,12 @@ if command -v tlp-stat &> /dev/null; then
     
     log ""
     log "TLP Status Summary:"
-    tlp-stat -s 2>/dev/null | head -30 | tee -a "$OUTPUT_FILE" || log "  Error running tlp-stat"
+    tlp-stat -s 2>/dev/null | head -30 | tee -a /dev/fd/3 || log "  Error running tlp-stat"
     
     log ""
     log "TLP Configuration (relevant settings):"
     if [ -f /etc/tlp.conf ]; then
-        grep -E "^(CPU_|RADEON_|PCIE_|SATA_|WIFI_|SOUND_)" /etc/tlp.conf 2>/dev/null | grep -v "^#" | tee -a "$OUTPUT_FILE" || log "  No active settings found"
+        grep -E "^(CPU_|RADEON_|PCIE_|SATA_|WIFI_|SOUND_)" /etc/tlp.conf 2>/dev/null | grep -v "^#" | tee -a /dev/fd/3 || log "  No active settings found"
     else
         log "  /etc/tlp.conf not found"
     fi
@@ -384,7 +395,7 @@ log_section "RECENT TLP ACTIVITY"
 
 if systemctl list-units --type=service | grep -q tlp; then
     log "Last 30 TLP journal entries:"
-    journalctl -u tlp.service -n 30 --no-pager 2>/dev/null | tee -a "$OUTPUT_FILE" || log "  No journal entries found"
+    journalctl -u tlp.service -n 30 --no-pager 2>/dev/null | tee -a /dev/fd/3 || log "  No journal entries found"
 else
     log "TLP service not found in systemd"
 fi

@@ -141,13 +141,26 @@ fn run_bounded(mut cmd: Command, timeout: Duration, max_output: usize) -> io::Re
 
     // The child has exited, so its pipes are closed unless a process it left
     // behind still holds them; do not wait on that one for long either.
-    let collect = |rx: Receiver<io::Result<Vec<u8>>>| {
+    let collect = |rx: &Receiver<io::Result<Vec<u8>>>| {
         rx.recv_timeout(OUTPUT_GRACE)
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "output never ended"))?
     };
 
-    let stdout = collect(stdout)?;
-    let stderr = collect(stderr)?;
+    let (stdout, stderr) = match (collect(&stdout), collect(&stderr)) {
+        (Ok(stdout), Ok(stderr)) => (stdout, stderr),
+        (stdout_result, stderr_result) => {
+            // Something the tool started still holds a pipe. It is in the
+            // tool's process group unless it deliberately left it, and a group
+            // that still has members cannot have had its id reused.
+            // SAFETY: plain syscall.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            // Give the reader threads the chance to see the pipes close.
+            let _ = (collect(&stdout), collect(&stderr));
+            return Err(stdout_result.and(stderr_result).err().unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "output never ended")
+            }));
+        }
+    };
 
     Ok(Output { status, stdout, stderr })
 }
@@ -283,6 +296,20 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A helper that exits but leaves a process holding its output pipes must
+    /// not tie up the caller, and that process must not be left running.
+    #[test]
+    fn test_run_bounded_cleans_up_processes_left_holding_the_pipes() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & exit 0"]);
+
+        let started = Instant::now();
+        let error = run_bounded(cmd, Duration::from_secs(10), 1024).expect_err("pipes stay open");
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
     }
 
     #[test]

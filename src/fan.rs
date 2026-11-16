@@ -28,6 +28,8 @@ pub struct FanDaemon {
     cpus:              Vec<HwMon>,
     nvidia_exists:     bool,
     displayed_warning: Cell<bool>,
+    /// Whether the last discovery failed, so the failure is logged once.
+    discovery_failed:  bool,
 }
 
 impl FanDaemon {
@@ -47,6 +49,7 @@ impl FanDaemon {
             cpus: Vec::new(),
             nvidia_exists,
             displayed_warning: Cell::new(false),
+            discovery_failed: false,
         };
 
         if let Err(err) = daemon.discover() {
@@ -163,13 +166,17 @@ impl FanDaemon {
     /// Calculate the correct duty cycle and apply it to all fans
     pub fn step(&mut self) {
         match self.discover() {
-            Ok(()) => self.set_duty(self.get_temp().and_then(|temp| self.get_duty(temp))),
+            Ok(()) => {
+                self.discovery_failed = false;
+                self.set_duty(self.get_temp().and_then(|temp| self.get_duty(temp)));
+            }
             // Without usable sensors the last duty written would stay in
             // effect whatever the temperature; let the firmware take over.
             Err(why) => {
-                if !self.platforms.is_empty() {
+                if !self.platforms.is_empty() && !self.discovery_failed {
                     log::warn!("fan daemon: {}; returning fans to automatic control", why);
                 }
+                self.discovery_failed = true;
                 self.set_duty(None);
             }
         }

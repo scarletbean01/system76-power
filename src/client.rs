@@ -50,12 +50,28 @@ async fn profile(client: &mut PowerDaemonProxy<'_>) -> io::Result<()> {
     Ok(())
 }
 
+/// The profile the running daemon reports as active, if it answers promptly.
+async fn daemon_profile() -> Option<crate::Profile> {
+    let ask = async {
+        let connection = zbus::Connection::system().await.ok()?;
+        let client = PowerDaemonProxy::new(&connection).await.ok()?;
+        client.get_profile().await.ok()
+    };
+
+    let name = tokio::time::timeout(std::time::Duration::from_secs(2), ask).await.ok()??;
+
+    [crate::Profile::Battery, crate::Profile::Balanced, crate::Profile::Performance]
+        .into_iter()
+        .find(|profile| profile.name() == name)
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn client(args: &Args) -> anyhow::Result<()> {
-    // The doctor audit is read-only and works with the daemon stopped, so it
-    // must run before any D-Bus connection is attempted.
+    // The doctor audit is read-only and works with the daemon stopped, so the
+    // daemon is only asked (briefly) which profile it applied; without an
+    // answer the audit falls back to an estimate.
     if let Args::Doctor = args {
-        let clean = crate::doctor::run()?;
+        let clean = crate::doctor::run(daemon_profile().await)?;
         if !clean {
             std::process::exit(1);
         }

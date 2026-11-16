@@ -262,20 +262,35 @@ impl Graphics {
     /// preserved.
     pub fn set_vendor(&self, vendor: GraphicsMode) -> Result<(), GraphicsDeviceError> {
         self.switchable_or_fail()?;
-        config::write_vendor_config(vendor)?;
 
-        log::info!("Updating initramfs");
-        let (cmd, arg) = config::update_initramfs_cmd();
-        let status = std::process::Command::new(cmd)
-            .arg(arg)
-            .status()
-            .map_err(|why| GraphicsDeviceError::Command { cmd, why })?;
+        // The files, the unit states and the initramfs change together or not
+        // at all: a mode whose initramfs was never built must not be left
+        // selected for the next boot.
+        let snapshot = ConfigSnapshot::capture()?;
 
-        if !status.success() {
-            return Err(GraphicsDeviceError::UpdateInitramfs(status));
-        }
+        let apply = || {
+            config::write_vendor_config(vendor)?;
 
-        Ok(())
+            log::info!("Updating initramfs");
+            let (cmd, arg) = config::update_initramfs_cmd();
+            let status = std::process::Command::new(cmd)
+                .arg(arg)
+                .status()
+                .map_err(|why| GraphicsDeviceError::Command { cmd, why })?;
+
+            if status.success() {
+                Ok(())
+            } else {
+                Err(GraphicsDeviceError::UpdateInitramfs(status))
+            }
+        };
+
+        apply().inspect_err(|why| {
+            log::error!("Graphics mode change failed ({}); restoring the previous configuration", why);
+            if let Err(restore) = snapshot.restore() {
+                log::error!("{}", restore);
+            }
+        })
     }
 
     /// Switch graphics mode at runtime without a reboot.
@@ -287,9 +302,6 @@ impl Graphics {
     /// - Automatically rolls back configuration and device state if an intermediate step fails.
     pub fn switch_runtime(&mut self, vendor: GraphicsMode) -> Result<SwitchReport, GraphicsDeviceError> {
         let policy = crate::config::current().graphics.runtime_restart_dm;
-        // A power-management write still pending from an earlier power-on or
-        // switch must not land in the middle of this one.
-        runtime::cancel_power_control();
         self.switch_runtime_with_ops(&transition::RealOps, vendor, policy)
     }
 
@@ -428,6 +440,12 @@ impl Graphics {
         stage: &mut SwitchStage,
         console_state: &mut runtime::ConsoleState,
     ) -> Result<(), GraphicsDeviceError> {
+        // The switch is going ahead (a refused one never gets here): a
+        // power-management write still pending from an earlier power-on or
+        // switch must not land in the middle of it. Bring-up, or the rollback
+        // of a failure, schedules the one that matches the outcome.
+        runtime::cancel_power_control();
+
         // Phase 1: Teardown
         if plan.teardown {
             *stage = SwitchStage::Teardown;
@@ -560,6 +578,11 @@ impl Graphics {
                 success = false;
             }
             ops.start_enabled_nvidia_services();
+            // The switch cancelled the pending power-management write; the
+            // GPU is back in `prev` mode and needs it again.
+            if let Some(pci_id) = self.nvidia.first().map(|dev| dev.id.clone()) {
+                ops.sysfs_power_control(pci_id, prev);
+            }
         }
 
         if let Err(e) = ops.restore_config(snapshot) {

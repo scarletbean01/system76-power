@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 use system76_power_zbus::ChargeProfile;
@@ -182,12 +182,41 @@ pub(crate) fn set_charge_thresholds((start, end): (u8, u8)) -> anyhow::Result<()
         Mechanism::Thresholds { start: start_path, end: end_path } => {
             // The kernel rejects a start threshold above the current end
             // threshold, so raise the end first when a start attribute exists.
-            if let Some(path) = start_path {
-                fs::write(&end_path, "100")?;
-                fs::write(path, start.to_string())?;
-            }
+            let previous_end = fs::read_to_string(&end_path).ok();
+            let previous_start = start_path.as_ref().and_then(|path| fs::read_to_string(path).ok());
 
-            fs::write(&end_path, end.to_string())?;
+            let apply = || -> io::Result<()> {
+                if let Some(path) = &start_path {
+                    fs::write(&end_path, "100")?;
+                    fs::write(path, start.to_string())?;
+                }
+
+                fs::write(&end_path, end.to_string())
+            };
+
+            // Firmware may reject values this code considers valid. A failure
+            // must not leave the battery charging to the temporary 100% limit.
+            if let Err(why) = apply() {
+                let mut restored = true;
+                if let (Some(path), Some(value)) = (&start_path, &previous_start) {
+                    // Lower the start first so the previous end is accepted.
+                    restored &= fs::write(path, value.trim()).is_ok();
+                }
+                match &previous_end {
+                    Some(value) => restored &= fs::write(&end_path, value.trim()).is_ok(),
+                    None => restored = false,
+                }
+
+                return Err(if restored {
+                    anyhow::anyhow!("failed to set charge thresholds (previous ones kept): {}", why)
+                } else {
+                    anyhow::anyhow!(
+                        "failed to set charge thresholds, and the previous ones could not be \
+                         restored: {}",
+                        why
+                    )
+                });
+            }
 
             Ok(())
         }

@@ -1,12 +1,12 @@
 // Copyright 2022 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::{util::write_value, Profile};
+use crate::{util::try_write_value, Profile};
 use concat_in_place::strcat;
 use std::{
     fmt::Write,
     fs::{self, File},
-    io::Read,
+    io::{self, Read},
 };
 
 /// Directory holding one `policyN` subdirectory per cpufreq policy.
@@ -17,24 +17,29 @@ const CPUFREQ_DIR: &str = "/sys/devices/system/cpu/cpufreq";
 /// `max_percent` caps `scaling_max_freq` relative to the boost ceiling
 /// (`amd_pstate_max_freq`, else `cpuinfo_max_freq`), never above what the
 /// current boost state allows; `battery_epp` is the configured Battery EPP.
-pub fn set(profile: Profile, max_percent: u8, battery_epp: &str) {
+///
+/// # Errors
+///
+/// Every setting is attempted; the error summarises the writes the kernel
+/// rejected, so a profile is never reported as applied when it was not.
+pub fn set(profile: Profile, max_percent: u8, battery_epp: &str) -> Result<(), String> {
     log::info!("Setting CPU frequency for profile: {:?}", profile);
 
     let policies = policy_dirs();
     let Some(first) = policies.first() else {
-        log::error!("  No cpufreq policies found - cannot configure CPU frequency");
-        return;
+        // Normal where the kernel has no cpufreq driver (e.g. virtual machines).
+        log::warn!("  No cpufreq policies found - cannot configure CPU frequency");
+        return Ok(());
     };
 
     let mut core = Cpu::from_dir(first);
     let Some(driver) = core.scaling_driver().map(str::to_owned) else {
-        log::error!("  Failed to detect CPU scaling driver - cannot configure CPU frequency");
-        return;
+        return Err("could not detect the CPU scaling driver".to_owned());
     };
     log::info!("  Detected CPU scaling driver: {}", driver);
 
     // Decide the scaling governor and EPP preference for this profile.
-    let governor = governor_for(profile, &driver);
+    let governors = governor_candidates(profile, &driver);
     let mut epp = epp_for(profile, &driver, battery_epp);
 
     // The battery EPP is user-configurable; fall back if the CPU does not
@@ -51,7 +56,7 @@ pub fn set(profile: Profile, max_percent: u8, battery_epp: &str) {
         }
     }
 
-    log::info!("  Selected governor: {}", governor);
+    log::info!("  Governors, in order of preference: {}", governors.join(", "));
     if let Some(ref pref) = epp {
         log::info!("  EPP preference: {}", pref);
     }
@@ -59,7 +64,10 @@ pub fn set(profile: Profile, max_percent: u8, battery_epp: &str) {
     // Boost first: with boost disabled, amd-pstate lowers `cpuinfo_max_freq`
     // to the nominal frequency. Reading it before re-enabling boost would cap
     // `scaling_max_freq` at nominal and leave the CPU stuck there.
-    set_boost(profile, &policies);
+    let mut failures: Vec<String> = Vec::new();
+    if let Err(why) = set_boost(profile, &policies) {
+        failures.push(why);
+    }
 
     let max_percent = max_percent.min(100);
     let mut configured = 0;
@@ -83,18 +91,41 @@ pub fn set(profile: Profile, max_percent: u8, battery_epp: &str) {
         // Even though amd-pstate-epp primarily uses EPP (Energy Performance Preference)
         // hints, the scaling_max_freq parameter must still be set to enforce the
         // maximum frequency cap. Without this, the CPU can get stuck at low frequencies.
-        core.set_frequency_minimum(min);
-        core.set_frequency_maximum(capped);
+        let mut results = vec![
+            ("scaling_min_freq", core.set_frequency_minimum(min)),
+            ("scaling_max_freq", core.set_frequency_maximum(capped)),
+        ];
 
         // The governor must be set before EPP: amd-pstate-epp rejects non-
         // `performance` preferences while the `performance` governor is active.
-        core.set_governor(governor);
+        // Governors are tried in order rather than looked up in
+        // `scaling_available_governors`: that file only lists the ones already
+        // registered, and writing the name of one built as a module loads it.
+        let mut governor_result = Ok(());
+        for governor in governors {
+            governor_result = core.set_governor(governor);
+            if governor_result.is_ok() {
+                break;
+            }
+            log::debug!("  {}: governor '{}' rejected", dir, governor);
+        }
+        results.push(("scaling_governor", governor_result));
 
         if let Some(preference) = &epp {
-            core.set_epp(preference);
+            results.push(("energy_performance_preference", core.set_epp(preference)));
         }
 
-        configured += 1;
+        let before = failures.len();
+        for (file, result) in results {
+            if let Err(why) = result {
+                log::warn!("  failed to set {}{}: {}", dir, file, why);
+                failures.push(format!("{}{}: {}", dir, file, why));
+            }
+        }
+
+        if failures.len() == before {
+            configured += 1;
+        }
     }
 
     log::info!(
@@ -103,6 +134,12 @@ pub fn set(profile: Profile, max_percent: u8, battery_epp: &str) {
         policies.len(),
         max_percent
     );
+
+    match failures.len() {
+        0 => Ok(()),
+        1 => Err(failures.remove(0)),
+        count => Err(format!("{} (and {} more failed writes)", failures[0], count - 1)),
+    }
 }
 
 /// The `policyN` directories under [`CPUFREQ_DIR`], sorted by policy number.
@@ -124,24 +161,47 @@ fn policy_dirs() -> Vec<String> {
     policies.into_iter().map(|(_, path)| path).collect()
 }
 
-/// Scaling governor for the given profile and CPU scaling driver.
+/// Scaling governors for the given profile and CPU scaling driver, most
+/// preferred first.
+///
+/// `amd-pstate-epp` and `intel_pstate` are the *active* drivers: their
+/// `powersave` governor scales with load, steered by EPP. Every other driver
+/// (including passive/guided `amd-pstate`) uses the generic governors, where
+/// `powersave` pins the CPU at its minimum frequency and is never wanted.
 #[must_use]
-pub fn governor_for(profile: Profile, driver: &str) -> &'static str {
+pub fn governor_candidates(profile: Profile, driver: &str) -> &'static [&'static str] {
+    let active = matches!(driver, "amd-pstate-epp" | "intel_pstate");
+
     match profile {
         // Prefer battery life over efficiency.
-        Profile::Battery => match driver {
-            "amd-pstate" | "amd-pstate-epp" | "intel_pstate" => "powersave",
-            _ => "conservative",
-        },
+        Profile::Battery if active => &["powersave"],
+        Profile::Battery => &["conservative", "schedutil", "ondemand"],
         // The most energy-efficient profile.
-        Profile::Balanced => match driver {
-            "amd-pstate" => "ondemand",
-            "amd-pstate-epp" | "intel_pstate" => "powersave",
-            _ => "schedutil",
-        },
+        Profile::Balanced if active => &["powersave"],
+        Profile::Balanced if driver == "amd-pstate" => &["ondemand", "schedutil", "conservative"],
+        Profile::Balanced => &["schedutil", "ondemand", "conservative"],
         // Maximum performance.
-        Profile::Performance => "performance",
+        Profile::Performance => &["performance"],
     }
+}
+
+/// The governor [`set`] is expected to have ended up with, for auditing.
+///
+/// `available` is the content of `scaling_available_governors`, which lists
+/// the governors registered right now: the first preferred one in it, or the
+/// first choice when none is (it is then loadable at best, and was not
+/// applied).
+#[must_use]
+pub fn expected_governor(profile: Profile, driver: &str, available: Option<&str>) -> &'static str {
+    let candidates = governor_candidates(profile, driver);
+
+    available
+        .and_then(|available| {
+            candidates.iter().copied().find(|candidate| {
+                available.split_ascii_whitespace().any(|entry| entry == *candidate)
+            })
+        })
+        .unwrap_or(candidates[0])
 }
 
 /// EPP (`energy_performance_preference`) for the given profile and driver, if
@@ -174,11 +234,15 @@ fn epp_available(preference: &str) -> bool {
 /// Controls CPU boost/turbo for AMD and generic cpufreq drivers.
 /// This complements Intel PState's no_turbo parameter handled in daemon/profiles.rs
 /// and provides boost control for AMD Ryzen CPUs via the generic cpufreq boost interface.
-fn set_boost(profile: Profile, policies: &[String]) {
+///
+/// Fails only when a boost control exists and every write to it was rejected.
+fn set_boost(profile: Profile, policies: &[String]) -> Result<(), String> {
     let boost_value = match profile {
         Profile::Battery => "0", // Disable boost on battery to save power
         Profile::Balanced | Profile::Performance => "1", // Enable boost
     };
+
+    let mut failure: Option<String> = None;
 
     // Try global boost path first (standard location)
     let global_boost_path = "/sys/devices/system/cpu/cpufreq/boost";
@@ -186,9 +250,12 @@ fn set_boost(profile: Profile, policies: &[String]) {
         match fs::write(global_boost_path, boost_value) {
             Ok(()) => {
                 log::info!("CPU boost set to {} for {:?} profile", boost_value, profile);
-                return;
+                return Ok(());
             }
-            Err(e) => log::warn!("Failed to set CPU boost at {}: {}", global_boost_path, e),
+            Err(e) => {
+                log::warn!("Failed to set CPU boost at {}: {}", global_boost_path, e);
+                failure = Some(format!("{}: {}", global_boost_path, e));
+            }
         }
     }
 
@@ -202,7 +269,10 @@ fn set_boost(profile: Profile, policies: &[String]) {
 
         match fs::write(&path, boost_value) {
             Ok(()) => written += 1,
-            Err(e) => log::warn!("Failed to set CPU boost at {}: {}", path, e),
+            Err(e) => {
+                log::warn!("Failed to set CPU boost at {}: {}", path, e);
+                failure.get_or_insert(format!("{}: {}", path, e));
+            }
         }
     }
 
@@ -213,8 +283,15 @@ fn set_boost(profile: Profile, policies: &[String]) {
             profile,
             written
         );
-    } else {
-        log::debug!("CPU boost control not available (neither global nor per-policy path found)");
+        return Ok(());
+    }
+
+    match failure {
+        Some(failure) => Err(failure),
+        None => {
+            log::debug!("CPU boost control not available (neither global nor per-policy path found)");
+            Ok(())
+        }
     }
 }
 
@@ -276,37 +353,37 @@ impl Cpu {
         self.get_value("scaling_driver")
     }
 
-    pub fn set_epp(&mut self, preference: &str) {
+    pub fn set_epp(&mut self, preference: &str) -> io::Result<()> {
         log::debug!("  Setting EPP to '{}' on {}", preference, &self.path[..self.path_len]);
-        self.set_value("energy_performance_preference", preference);
+        self.set_value("energy_performance_preference", preference)
     }
 
-    pub fn set_frequency_maximum(&mut self, frequency: usize) {
+    pub fn set_frequency_maximum(&mut self, frequency: usize) -> io::Result<()> {
         log::debug!(
             "  Setting max frequency to {} kHz on {}",
             frequency,
             &self.path[..self.path_len]
         );
-        self.set_value("scaling_max_freq", frequency);
+        self.set_value("scaling_max_freq", frequency)
     }
 
-    pub fn set_frequency_minimum(&mut self, frequency: usize) {
+    pub fn set_frequency_minimum(&mut self, frequency: usize) -> io::Result<()> {
         log::debug!(
             "  Setting min frequency to {} kHz on {}",
             frequency,
             &self.path[..self.path_len]
         );
-        self.set_value("scaling_min_freq", frequency);
+        self.set_value("scaling_min_freq", frequency)
     }
 
-    pub fn set_governor(&mut self, governor: &str) {
+    pub fn set_governor(&mut self, governor: &str) -> io::Result<()> {
         log::debug!("  Setting governor to '{}' on {}", governor, &self.path[..self.path_len]);
-        self.set_value("scaling_governor", governor);
+        self.set_value("scaling_governor", governor)
     }
 
-    fn set_value<V: std::fmt::Display>(&mut self, file: &str, value: V) {
+    fn set_value<V: std::fmt::Display>(&mut self, file: &str, value: V) -> io::Result<()> {
         self.path.truncate(self.path_len);
-        write_value(strcat!(&mut self.path, file), value);
+        try_write_value(strcat!(&mut self.path, file), value)
     }
 
     fn get_value(&mut self, file: &str) -> Option<&str> {
@@ -325,4 +402,50 @@ impl Cpu {
 
 fn cpu_path(buffer: &mut String, core: usize) {
     let _ = write!(buffer, "/sys/devices/system/cpu/cpu{}/cpufreq/", core);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_drivers_use_their_own_powersave() {
+        for driver in ["amd-pstate-epp", "intel_pstate"] {
+            assert_eq!(governor_candidates(Profile::Battery, driver), ["powersave"]);
+            assert_eq!(governor_candidates(Profile::Balanced, driver), ["powersave"]);
+        }
+    }
+
+    /// The generic `powersave` governor pins the CPU at its minimum frequency,
+    /// so passive drivers must never be given it.
+    #[test]
+    fn passive_drivers_never_get_powersave() {
+        for driver in ["amd-pstate", "intel_cpufreq", "acpi-cpufreq"] {
+            for profile in [Profile::Battery, Profile::Balanced, Profile::Performance] {
+                let candidates = governor_candidates(profile, driver);
+                assert!(!candidates.is_empty());
+                assert!(!candidates.contains(&"powersave"), "{driver}: {candidates:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn expected_governor_follows_what_is_registered() {
+        // The first choice is registered.
+        assert_eq!(
+            expected_governor(Profile::Battery, "acpi-cpufreq", Some("conservative schedutil")),
+            "conservative"
+        );
+        // It is not, so the daemon will have fallen back to the next one.
+        assert_eq!(
+            expected_governor(Profile::Battery, "acpi-cpufreq", Some("performance schedutil")),
+            "schedutil"
+        );
+        // Nothing preferred is registered, or the list is unknown: first choice.
+        assert_eq!(
+            expected_governor(Profile::Battery, "acpi-cpufreq", Some("performance")),
+            "conservative"
+        );
+        assert_eq!(expected_governor(Profile::Battery, "acpi-cpufreq", None), "conservative");
+    }
 }

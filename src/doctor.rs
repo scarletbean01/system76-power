@@ -21,6 +21,8 @@ const PLATFORM_PROFILE: &str = "/sys/firmware/acpi/platform_profile";
 const CPU_BOOST: &str = "/sys/devices/system/cpu/cpufreq/boost";
 const SCALING_DRIVER: &str = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver";
 const SCALING_GOVERNOR: &str = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
+const SCALING_AVAILABLE_GOVERNORS: &str =
+    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors";
 const ENERGY_PREFERENCE: &str = "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference";
 const AVAILABLE_PREFERENCES: &str =
     "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences";
@@ -35,14 +37,24 @@ const RFKILL_PATH: &str = "/sys/class/rfkill";
 /// Returns `Ok(true)` when no check drifted, `Ok(false)` when at least one
 /// knob drifted. Unreadable knobs and unsupported mechanisms are `SKIP`, never
 /// errors.
-pub fn run() -> anyhow::Result<bool> {
+///
+/// `daemon_profile` is the profile the running daemon reports, when it could
+/// be asked. Only that is the real active profile: a user may have selected
+/// one by hand, which neither the platform profile nor the power source show.
+pub fn run(daemon_profile: Option<Profile>) -> anyhow::Result<bool> {
     // The CLI process starts from config defaults; read the on-disk
     // configuration that the daemon uses before auditing anything.
     let config = config::reload();
 
-    let (profile, origin) = active_profile(&config);
+    let (profile, origin) = match daemon_profile {
+        Some(profile) => (Some(profile), "reported by the power daemon".to_owned()),
+        None => {
+            let (profile, origin) = active_profile(&config);
+            (profile, format!("daemon did not answer; estimated from {}", origin))
+        }
+    };
     let name = profile.map_or_else(|| "unknown".to_owned(), |profile| format!("{:?}", profile));
-    println!("Active profile: {} (from {})", name, origin);
+    println!("Active profile: {} ({})", name, origin);
 
     let mut tally = Tally::default();
     check_acpi_platform_profile(&mut tally, profile);
@@ -63,8 +75,8 @@ pub fn run() -> anyhow::Result<bool> {
 
 // ── Active profile determination ─────────────────────────────────────────────
 
-/// The profile currently in effect, plus a description of how it was
-/// determined.
+/// An estimate of the profile in effect when the daemon cannot be asked, plus
+/// a description of what it is based on.
 fn active_profile(config: &config::Config) -> (Option<Profile>, String) {
     if acpi_platform::supported() {
         return match fs::read_to_string(PLATFORM_PROFILE) {
@@ -228,7 +240,8 @@ fn check_governor(tally: &mut Tally, profile: Option<Profile>) {
         Err(reason) => return tally.skip(LABEL, &reason),
     };
 
-    let expected = cpufreq::governor_for(profile, &driver);
+    let available = read_trimmed(SCALING_AVAILABLE_GOVERNORS).ok();
+    let expected = cpufreq::expected_governor(profile, &driver, available.as_deref());
     report_value(tally, LABEL, read_trimmed(SCALING_GOVERNOR), expected);
 }
 
