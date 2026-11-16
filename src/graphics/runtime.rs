@@ -10,6 +10,7 @@
 //!   2. **Configuration** — write config files (handled by `config::write_vendor_config`).
 //!   3. **Bring-up** — rescan PCI bus, load modules, start services, restart DM.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fs, io, path, process, thread, time};
 
 use crate::modprobe;
@@ -271,8 +272,9 @@ fn process_uses(proc_dir: &path::Path, matches: &dyn Fn(&path::Path) -> bool) ->
     }
 
     // Mappings outlive the fd they were made from (CUDA maps /dev/nvidia*).
-    let maps = fs::read_to_string(proc_dir.join("maps"))?;
-    Ok(maps
+    // Mapped file names are arbitrary bytes, not necessarily UTF-8.
+    let maps = fs::read(proc_dir.join("maps"))?;
+    Ok(String::from_utf8_lossy(&maps)
         .lines()
         .filter_map(|line| line.split_whitespace().nth(5))
         .any(|mapped| matches(path::Path::new(mapped))))
@@ -504,6 +506,15 @@ pub(crate) fn start_enabled_nvidia_services() {
 
 // ── PCI power control ─────────────────────────────────────────────────────────
 
+/// Bumped whenever pending deferred power-control writes become stale.
+static POWER_CONTROL_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Invalidate deferred power-control writes that have not happened yet, and
+/// return the new generation.
+pub(crate) fn cancel_power_control() -> u64 {
+    POWER_CONTROL_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 // HACK: Normally, power/control would be set to "auto" by a udev rule in
 // nvidia-drivers, but because of a bug we cannot enable automatic power
 // management too early after turning on the GPU. Otherwise, it will turn off
@@ -513,9 +524,20 @@ pub(crate) fn start_enabled_nvidia_services() {
 //
 // Ref: pop-os/nvidia-graphics-drivers@f9815ed603bd
 // Ref: system76/firmware-open#160
+//
+// Only the most recent request is honoured: each one (and every switch or
+// power-off, through `cancel_power_control`) supersedes those still waiting,
+// so a stale write can never land on a GPU that has since been reconfigured.
 pub(crate) fn sysfs_power_control(pciid: String, mode: GraphicsMode) {
+    let generation = cancel_power_control();
+
     thread::spawn(move || {
         thread::sleep(time::Duration::from_millis(5000));
+
+        if POWER_CONTROL_GENERATION.load(Ordering::SeqCst) != generation {
+            log::info!("Power control for {} superseded; skipping", pciid);
+            return;
+        }
 
         let control = format!("/sys/bus/pci/devices/{}/power/control", pciid);
         if !path::Path::new(&control).exists() {

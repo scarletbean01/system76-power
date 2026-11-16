@@ -28,6 +28,10 @@ pub enum GraphicsDeviceError {
     ModulesFetch(io::Error),
     #[error("does not have switchable graphics")]
     NotSwitchable,
+    #[error("cannot tell whether a display is connected to the discrete GPU: {}", _0)]
+    DgpuDisplayUnknown(io::Error),
+    #[error("refusing to power off the discrete GPU: {}", _0)]
+    PowerOffUnsafe(String),
     #[error("PCI driver error on {}: {}", device, why)]
     PciDriver { device: String, why: io::Error },
     #[error("failed to get PRIME value: {}", _0)]

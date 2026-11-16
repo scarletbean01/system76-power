@@ -287,6 +287,9 @@ impl Graphics {
     /// - Automatically rolls back configuration and device state if an intermediate step fails.
     pub fn switch_runtime(&mut self, vendor: GraphicsMode) -> Result<SwitchReport, GraphicsDeviceError> {
         let policy = crate::config::current().graphics.runtime_restart_dm;
+        // A power-management write still pending from an earlier power-on or
+        // switch must not land in the middle of this one.
+        runtime::cancel_power_control();
         self.switch_runtime_with_ops(&transition::RealOps, vendor, policy)
     }
 
@@ -525,12 +528,18 @@ impl Graphics {
         if prev == GraphicsMode::Integrated {
             ops.stop_nvidia_services();
             ops.kill_nvidia_device_users();
-            if let Err(why) = unload_nvidia_modules(ops) {
-                log::error!("Rollback: {}", why);
-                success = false;
-            }
+            // As in the forward teardown, the device may only be detached
+            // once the driver is verifiably gone; otherwise it still has users.
+            let unloaded = match unload_nvidia_modules(ops) {
+                Ok(()) => true,
+                Err(why) => {
+                    log::error!("Rollback: {}; leaving the GPU attached", why);
+                    success = false;
+                    false
+                }
+            };
             let runtimepm = nvidia::gpu_supports_runtimepm(&self.nvidia).unwrap_or(false);
-            if !runtimepm {
+            if unloaded && !runtimepm {
                 for dev in &self.nvidia {
                     if ops.unbind_device(dev).is_err() {
                         success = false;
@@ -583,7 +592,8 @@ impl Graphics {
         } else {
             log::info!("Disabling graphics power");
 
-            // TODO: Don't allow turning off power if nvidia_drm modeset is enabled
+            self.ensure_power_off_is_safe()?;
+            runtime::cancel_power_control();
 
             unsafe {
                 // Unbind NVIDIA graphics devices and their functions
@@ -597,6 +607,32 @@ impl Graphics {
         }
 
         Ok(())
+    }
+
+    /// Refuses to power the dGPU off while anything may still be using it.
+    ///
+    /// Powering off unbinds and removes the device with no teardown and no
+    /// rollback, so it is only allowed in the state a finished switch to
+    /// integrated graphics leaves behind: no GPU driver loaded, no display on
+    /// its connectors, no process holding it. Anything else has to go through
+    /// a graphics mode switch.
+    fn ensure_power_off_is_safe(&self) -> Result<(), GraphicsDeviceError> {
+        if self.get_vendor()? != GraphicsMode::Integrated {
+            return Err(GraphicsDeviceError::PowerOffUnsafe(
+                "the NVIDIA driver is loaded; switch to integrated graphics first".into(),
+            ));
+        }
+
+        if let Some(connector) = transition::dgpu_display_connected(&self.nvidia)
+            .map_err(GraphicsDeviceError::DgpuDisplayUnknown)?
+        {
+            return Err(GraphicsDeviceError::PowerOffUnsafe(format!(
+                "a display is connected to the discrete GPU ({})",
+                connector
+            )));
+        }
+
+        runtime::check_device_users_idle(&self.nvidia)
     }
 
     pub fn auto_power(&self) -> Result<(), GraphicsDeviceError> {

@@ -51,7 +51,8 @@ impl LiveState {
         });
 
         let dgpu_driver_bound = graphics.nvidia.iter().any(|d| d.is_driver_bound());
-        let dgpu_display_connected = dgpu_display_connected(&graphics.nvidia);
+        let dgpu_display_connected = dgpu_display_connected(&graphics.nvidia)
+            .map_err(GraphicsDeviceError::DgpuDisplayUnknown)?;
 
         Ok(Self {
             nvidia_modules_loaded,
@@ -62,20 +63,31 @@ impl LiveState {
 }
 
 /// Detect if any display connector driven by the discrete NVIDIA GPU is currently connected.
-pub(crate) fn dgpu_display_connected(nvidia_devices: &[GraphicsDevice]) -> Option<String> {
+///
+/// Fails closed: the answer decides whether the GPU may be torn down, so a
+/// connector whose state or owner cannot be read is an error, never "no
+/// display".
+pub(crate) fn dgpu_display_connected(
+    nvidia_devices: &[GraphicsDevice],
+) -> io::Result<Option<String>> {
     dgpu_display_connected_in(path::Path::new("/sys/class/drm"), nvidia_devices)
 }
 
 pub(crate) fn dgpu_display_connected_in(
     drm_dir: &path::Path,
     nvidia_devices: &[GraphicsDevice],
-) -> Option<String> {
+) -> io::Result<Option<String>> {
+    // No DRM class at all means no driver is driving any display.
     if nvidia_devices.is_empty() || !drm_dir.exists() {
-        return None;
+        return Ok(None);
     }
 
-    let entries = fs::read_dir(drm_dir).ok()?;
-    for entry in entries.flatten() {
+    let describe = |what: &str, path: &path::Path, why: io::Error| {
+        io::Error::new(why.kind(), format!("{} {}: {}", what, path.display(), why))
+    };
+
+    for entry in fs::read_dir(drm_dir).map_err(|why| describe("cannot list", drm_dir, why))? {
+        let entry = entry.map_err(|why| describe("cannot list", drm_dir, why))?;
         let file_name = entry.file_name().to_string_lossy().to_string();
         // Connector directories are named like `card0-DP-1` or `card1-HDMI-A-1`
         if !file_name.contains('-') {
@@ -83,33 +95,31 @@ pub(crate) fn dgpu_display_connected_in(
         }
 
         let status_path = entry.path().join("status");
-        if let Ok(status) = fs::read_to_string(&status_path) {
-            if status.trim() == "connected" {
-                // Determine whether this connector belongs to an NVIDIA device
-                let dev_link = entry.path().join("device");
-                let belongs_to_nvidia = if let Ok(canonical) = fs::canonicalize(&dev_link) {
-                    let canon_str = canonical.to_string_lossy();
-                    nvidia_devices.iter().any(|dev| canon_str.contains(dev.id()))
-                } else {
-                    // Try parent card directory: e.g. card1 from card1-DP-1
-                    let card_name = file_name.split('-').next().unwrap_or_default();
-                    let card_dev_link = drm_dir.join(card_name).join("device");
-                    if let Ok(canonical) = fs::canonicalize(&card_dev_link) {
-                        let canon_str = canonical.to_string_lossy();
-                        nvidia_devices.iter().any(|dev| canon_str.contains(dev.id()))
-                    } else {
-                        false
-                    }
-                };
+        let status = match fs::read_to_string(&status_path) {
+            Ok(status) => status,
+            // The connector went away while listing: nothing is plugged into it.
+            Err(why) if why.kind() == io::ErrorKind::NotFound => continue,
+            Err(why) => return Err(describe("cannot read", &status_path, why)),
+        };
 
-                if belongs_to_nvidia {
-                    return Some(file_name);
-                }
-            }
+        if status.trim() != "connected" {
+            continue;
+        }
+
+        // Determine whether this connector belongs to an NVIDIA device, by
+        // its own device link or its card's (e.g. card1 from card1-DP-1).
+        let card_name = file_name.split('-').next().unwrap_or_default();
+        let device = fs::canonicalize(entry.path().join("device"))
+            .or_else(|_| fs::canonicalize(drm_dir.join(card_name).join("device")))
+            .map_err(|why| describe("cannot tell which GPU drives", &entry.path(), why))?;
+
+        let device = device.to_string_lossy();
+        if nvidia_devices.iter().any(|dev| device.contains(dev.id())) {
+            return Ok(Some(file_name));
         }
     }
 
-    None
+    Ok(None)
 }
 
 /// The planned actions for a runtime graphics transition.
@@ -773,7 +783,12 @@ pub(crate) mod tests {
         let drm = temp_dir.join("class/drm");
         fs::create_dir_all(&drm).unwrap();
 
-        // Create card0 (iGPU) connector
+        // Create card0 (iGPU) with a connected connector
+        let igpu = temp_dir.join("devices/pci0000:00/0000:00:02.0");
+        fs::create_dir_all(&igpu).unwrap();
+        let card0 = drm.join("card0");
+        fs::create_dir_all(&card0).unwrap();
+        std::os::unix::fs::symlink(&igpu, card0.join("device")).unwrap();
         let card0_edp = drm.join("card0-eDP-1");
         fs::create_dir_all(&card0_edp).unwrap();
         fs::write(card0_edp.join("status"), "connected\n").unwrap();
@@ -786,8 +801,31 @@ pub(crate) mod tests {
         let dummy_nvidia = vec![GraphicsDevice::new("0000:01:00.0".to_string(), 0x10de, vec![])];
 
         // Neither connector is connected on NVIDIA
-        let detected = dgpu_display_connected_in(&drm, &dummy_nvidia);
+        let detected = dgpu_display_connected_in(&drm, &dummy_nvidia).unwrap();
         assert!(detected.is_none());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    /// A connected connector that cannot be attributed to a GPU, or whose
+    /// status cannot be read, must not be reported as "no display".
+    #[test]
+    fn test_dgpu_display_detection_fails_closed() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("s76_test_drm_unknown_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let drm = temp_dir.join("class/drm");
+        let dummy_nvidia = vec![GraphicsDevice::new("0000:01:00.0".to_string(), 0x10de, vec![])];
+
+        // Connected, but no device link says which GPU drives it.
+        let orphan = drm.join("card1-DP-1");
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join("status"), "connected\n").unwrap();
+        assert!(dgpu_display_connected_in(&drm, &dummy_nvidia).is_err());
+
+        // Status that is not valid UTF-8.
+        fs::write(orphan.join("status"), [0xff, 0xfe]).unwrap();
+        assert!(dgpu_display_connected_in(&drm, &dummy_nvidia).is_err());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -921,7 +959,7 @@ pub(crate) mod tests {
 
         let dummy_nvidia = vec![GraphicsDevice::new("0000:01:00.0".to_string(), 0x10de, vec![])];
 
-        let detected = dgpu_display_connected_in(&drm, &dummy_nvidia);
+        let detected = dgpu_display_connected_in(&drm, &dummy_nvidia).unwrap();
         assert_eq!(detected, Some("card1-DP-1".to_string()));
 
         let _ = fs::remove_dir_all(&temp_dir);
@@ -1155,6 +1193,27 @@ pub(crate) mod tests {
 
         let calls = ops.calls.lock().unwrap();
         assert_eq!(*calls, vec!["snapshot_config".to_string()]);
+    }
+
+    /// If the driver cannot be unloaded during rollback, the GPU is still in
+    /// use: it must not be unbound or removed from under its users.
+    #[test]
+    fn test_rollback_keeps_device_when_modules_stay_loaded() {
+        let mut graphics = mock_graphics();
+        let ops = RecordingOps::new(GraphicsMode::Integrated, live_loaded(), None);
+        *ops.loaded_modules.lock().unwrap() = vec!["nvidia".to_string()];
+
+        let snapshot = ConfigSnapshot::default();
+        let result = graphics.rollback_with_ops(&ops, GraphicsMode::Integrated, &snapshot);
+
+        assert!(result.is_err(), "a driver that stays loaded is an incomplete rollback");
+        let calls = ops.calls.lock().unwrap();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("unbind_device") || c.starts_with("remove_device")),
+            "device must be left alone: {:?}",
+            calls
+        );
+        assert!(calls.contains(&"restore_config".to_string()));
     }
 
     #[test]

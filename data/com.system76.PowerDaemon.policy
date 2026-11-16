@@ -13,4 +13,13 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
+  <action id="com.system76.powerdaemon.set-graphics">
+    <description>Switch graphics mode or discrete GPU power</description>
+    <message>Changing the graphics mode or GPU power requires authorization</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

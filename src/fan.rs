@@ -58,11 +58,15 @@ impl FanDaemon {
 
     /// Discover all utilizable hwmon devices
     fn discover(&mut self) -> Result<(), FanDaemonError> {
+        // Enumerate before forgetting anything: if this fails, the fans found
+        // earlier must stay known so they can be handed back to the firmware.
+        let hwmons = HwMon::all().map_err(FanDaemonError::HwmonDevices)?;
+
         self.amdgpus.clear();
         self.platforms.clear();
         self.cpus.clear();
 
-        for hwmon in HwMon::all().map_err(FanDaemonError::HwmonDevices)? {
+        for hwmon in hwmons {
             if let Ok(name) = hwmon.name() {
                 log::debug!("hwmon: {}", name);
 
@@ -113,8 +117,7 @@ impl FanDaemon {
                 Ok(()) => {
                     if nv_temp != 0 {
                         log::debug!("highest nvidia temp: {}", nv_temp);
-                        temp_opt =
-                            Some(temp_opt.map_or(nv_temp, |temp| cmp::max(nv_temp * 1000, temp)));
+                        temp_opt = Some(highest_temp(temp_opt, nv_temp));
                     }
                 }
                 Err(why) => {
@@ -159,8 +162,16 @@ impl FanDaemon {
 
     /// Calculate the correct duty cycle and apply it to all fans
     pub fn step(&mut self) {
-        if self.discover().is_ok() {
-            self.set_duty(self.get_temp().and_then(|temp| self.get_duty(temp)));
+        match self.discover() {
+            Ok(()) => self.set_duty(self.get_temp().and_then(|temp| self.get_duty(temp))),
+            // Without usable sensors the last duty written would stay in
+            // effect whatever the temperature; let the firmware take over.
+            Err(why) => {
+                if !self.platforms.is_empty() {
+                    log::warn!("fan daemon: {}; returning fans to automatic control", why);
+                }
+                self.set_duty(None);
+            }
         }
     }
 }
@@ -314,6 +325,13 @@ impl FanCurve {
     }
 }
 
+/// The highest of the hwmon temperature (thousandths of a degree Celsius, if
+/// any) and the NVIDIA temperature (whole degrees Celsius), in thousandths.
+fn highest_temp(hwmon_millicelsius: Option<u32>, nvidia_celsius: u32) -> u32 {
+    let nvidia = nvidia_celsius.saturating_mul(1000);
+    hwmon_millicelsius.map_or(nvidia, |temp| cmp::max(nvidia, temp))
+}
+
 pub fn nvidia_temperatures<F: FnMut(u32)>(func: F) -> io::Result<()> {
     let output = Command::new("nvidia-smi")
         .arg("--query-gpu=temperature.gpu")
@@ -334,6 +352,14 @@ pub fn nvidia_temperatures<F: FnMut(u32)>(func: F) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvidia_temperature_is_converted_to_millicelsius() {
+        // Only NVIDIA reported: 90 C must not be read as 0.09 C.
+        assert_eq!(highest_temp(None, 90), 90_000);
+        assert_eq!(highest_temp(Some(45_000), 90), 90_000);
+        assert_eq!(highest_temp(Some(95_000), 90), 95_000);
+    }
 
     #[test]
     fn duty_interpolation() {

@@ -37,6 +37,7 @@ pub mod profiles;
 use system76_power_zbus::ChargeProfile;
 
 const THRESHOLD_POLICY: &str = "com.system76.powerdaemon.set-charge-thresholds";
+const GRAPHICS_POLICY: &str = "com.system76.powerdaemon.set-graphics";
 const NET_HADESS_POWER_PROFILES_DBUS_NAME: &str = "net.hadess.PowerProfiles";
 const NET_HADESS_POWER_PROFILES_DBUS_PATH: &str = "/net/hadess/PowerProfiles";
 const POWER_PROFILES_DBUS_NAME: &str = "org.freedesktop.UPower.PowerProfiles";
@@ -122,6 +123,59 @@ fn parse_graphics_mode(vendor: &str) -> zbus::fdo::Result<GraphicsMode> {
     vendor.parse::<GraphicsMode>().map_err(|why| zbus::fdo::Error::InvalidArgs(why.to_string()))
 }
 
+/// Requires the D-Bus caller of the message with `header` to be authorized
+/// for the polkit `action`.
+///
+/// The subject is the *caller's* bus name, never this (root) process. Root
+/// callers are allowed without asking polkit, so boot-time units keep working
+/// before polkit is up. Anything that cannot be verified is denied.
+async fn authorize(
+    connection: &zbus::Connection,
+    header: &zbus::MessageHeader<'_>,
+    action: &str,
+) -> zbus::fdo::Result<()> {
+    let denied = |why: String| zbus::fdo::Error::AccessDenied(why);
+
+    let sender = header
+        .sender()
+        .ok()
+        .flatten()
+        .ok_or_else(|| denied("request has no sender".into()))?
+        .to_owned();
+
+    let uid = zbus::fdo::DBusProxy::new(connection)
+        .await?
+        .get_connection_unix_user(sender.into())
+        .await?;
+
+    if uid == 0 {
+        return Ok(());
+    }
+
+    let subject = zbus_polkit::policykit1::Subject::new_for_message_header(header)
+        .map_err(|why| denied(format!("could not identify the caller: {}", why)))?;
+
+    let authorized = zbus_polkit::policykit1::AuthorityProxy::new(connection)
+        .await
+        .map_err(|why| denied(format!("could not connect to polkit: {}", why)))?
+        .check_authorization(
+            &subject,
+            action,
+            &HashMap::new(),
+            zbus_polkit::policykit1::CheckAuthorizationFlags::AllowUserInteraction.into(),
+            "",
+        )
+        .await
+        .map_err(|why| denied(format!("could not check polkit authorization: {}", why)))?
+        .is_authorized;
+
+    if authorized {
+        Ok(())
+    } else {
+        Err(denied(format!("not authorized for {}", action)))
+    }
+}
+
 fn mode_change_busy_error() -> zbus::fdo::Error {
     zbus::fdo::Error::Failed("Graphics switch in progress".into())
 }
@@ -168,13 +222,53 @@ struct PendingRefresh {
     next_try: Instant,
 }
 
+type RefreshResult = Result<Result<(), crate::errors::DisplayError>, tokio::task::JoinError>;
+
+/// Runs the (blocking) refresh-rate change off the async runtime.
+async fn run_set_refresh_rate(hz: u32) -> RefreshResult {
+    tokio::task::spawn_blocking(move || crate::display::set_refresh_rate(hz)).await
+}
+
+/// Runs the (blocking) display-mode change off the async runtime.
+async fn run_set_display_mode(mode_spec: crate::config::ModeSpec) -> Result<(), String> {
+    match tokio::task::spawn_blocking(move || crate::display::set_display_mode(&mode_spec)).await {
+        Ok(result) => result.map_err(|why| why.to_string()),
+        Err(why) => Err(format!("display mode change panicked: {}", why)),
+    }
+}
+
+/// Re-applies the refresh rate for new graphical sessions and runs due
+/// retries, once per second.
+///
+/// This talks to tools in the user's session, which that user can stall, so
+/// it runs in its own task and the daemon lock is released while a tool runs:
+/// neither fan control nor profile requests ever wait on a user's session.
+async fn display_poll_loop(daemon: Arc<Mutex<PowerDaemon>>) {
+    while CONTINUE.load(Ordering::SeqCst) {
+        sleep(Duration::from_millis(1000)).await;
+
+        let Some(due) = daemon.lock().await.due_refresh() else { continue };
+
+        let result = run_set_refresh_rate(due.hz).await;
+
+        let mut daemon = daemon.lock().await;
+        // Only record the outcome if nothing rescheduled or cancelled this
+        // attempt while the lock was released.
+        if daemon.pending_refresh.is_some_and(|p| p.hz == due.hz && p.attempts == due.attempts) {
+            daemon.record_refresh_result(due.hz, due.attempts, result);
+        }
+    }
+}
+
 struct PowerDaemon {
     initial_set:                 bool,
     graphics:                    Arc<std::sync::Mutex<Graphics>>,
     switch_in_progress:          Arc<AtomicBool>,
     /// The last applied profile; `None` until the initial profile is set.
     power_profile:               Option<Profile>,
-    held_profiles:               Vec<(u32, &'static str, String, String)>,
+    /// Profile holds: cookie, profile, reason, application id, and the
+    /// unique bus name of the caller that owns the hold.
+    held_profiles:               Vec<(u32, &'static str, String, String, String)>,
     profile_ids:                 u32,
     connections:                 Option<(zbus::Connection, zbus::Connection, zbus::Connection)>,
     auto_switch_manual_override: bool,
@@ -243,9 +337,13 @@ impl PowerDaemon {
     /// Sets the display refresh rate (off the async runtime). A failure that
     /// may be transient schedules a retry with exponential backoff.
     async fn set_refresh_rate(&mut self, hz: u32, attempts: u32) {
-        let result =
-            tokio::task::spawn_blocking(move || crate::display::set_refresh_rate(hz)).await;
+        let result = run_set_refresh_rate(hz).await;
+        self.record_refresh_result(hz, attempts, result);
+    }
 
+    /// Records the outcome of a refresh-rate change, scheduling a retry with
+    /// exponential backoff after a failure that may be transient.
+    fn record_refresh_result(&mut self, hz: u32, attempts: u32, result: RefreshResult) {
         self.pending_refresh = match result {
             Ok(Ok(())) => None,
             Ok(Err(why))
@@ -274,9 +372,10 @@ impl PowerDaemon {
         };
     }
 
-    /// Called once per main-loop tick: re-applies the profile's refresh rate
-    /// when a graphical session (re)starts, and runs due retries.
-    async fn poll_display(&mut self) {
+    /// Called once per display-poll tick: schedules the profile's refresh
+    /// rate when a graphical session (re)starts, and returns the refresh
+    /// change that is due now, if any. Never blocks on the session.
+    fn due_refresh(&mut self) -> Option<PendingRefresh> {
         let session = crate::display::session_fingerprint();
 
         if session != self.display_session {
@@ -298,15 +397,19 @@ impl PowerDaemon {
         }
 
         // Without a session every attempt would fail; wait for one.
-        if self.display_session.is_none() {
-            return;
+        self.display_session?;
+
+        let pending = self.pending_refresh?;
+
+        // The profile, the configuration or the AC display lock may have
+        // changed since this was scheduled; a stale rate must not be applied.
+        if self.profile_refresh_hz() != Some(pending.hz) {
+            log::debug!("dropping stale {}Hz refresh-rate retry", pending.hz);
+            self.pending_refresh = None;
+            return None;
         }
 
-        if let Some(pending) = self.pending_refresh {
-            if Instant::now() >= pending.next_try {
-                self.set_refresh_rate(pending.hz, pending.attempts).await;
-            }
-        }
+        (Instant::now() >= pending.next_try).then_some(pending)
     }
 
     /// Applies `profile` unless it is already active (or `force` is set).
@@ -414,6 +517,14 @@ impl System76Power {
         result.map_err(zbus_error_from_display)
     }
 
+    /// Powers the dGPU on or off as the current graphics mode requires.
+    fn apply_auto_graphics_power(&self) -> zbus::fdo::Result<()> {
+        // Powering the GPU on or off must not overlap a mode change.
+        let _busy = FlagGuard::acquire(&self.mode_change_busy).ok_or_else(mode_change_busy_error)?;
+        let g = self.lock_graphics()?;
+        g.auto_power().map_err(zbus_error_from_display)
+    }
+
     fn lock_graphics(&self) -> zbus::fdo::Result<std::sync::MutexGuard<'_, Graphics>> {
         if self.switch_in_progress.load(Ordering::SeqCst) {
             return Err(zbus::fdo::Error::Failed("Graphics switch in progress".into()));
@@ -517,8 +628,14 @@ impl System76Power {
             .map(|mode| <&'static str>::from(mode).to_owned())
     }
 
-    async fn set_graphics(&mut self, vendor: &str) -> zbus::fdo::Result<()> {
+    async fn set_graphics(
+        &mut self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: zbus::MessageHeader<'_>,
+        vendor: &str,
+    ) -> zbus::fdo::Result<()> {
         let mode = parse_graphics_mode(vendor)?;
+        authorize(connection, &header, GRAPHICS_POLICY).await?;
 
         // Held until the config is written and the initramfs rebuilt, so this
         // cannot overlap a runtime switch (or its background rebuild).
@@ -548,9 +665,12 @@ impl System76Power {
     async fn set_graphics_runtime(
         &mut self,
         #[zbus(signal_context)] ctx: zbus::SignalContext<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: zbus::MessageHeader<'_>,
         vendor: &str,
     ) -> zbus::fdo::Result<()> {
         let mode = parse_graphics_mode(vendor)?;
+        authorize(connection, &header, GRAPHICS_POLICY).await?;
         let target = <&'static str>::from(mode).to_owned();
 
         // `busy` covers the whole operation, including the initramfs rebuild and
@@ -805,14 +925,26 @@ impl System76Power {
         g.get_power().map_err(zbus_error_from_display)
     }
 
-    async fn set_graphics_power(&mut self, power: bool) -> zbus::fdo::Result<()> {
+    async fn set_graphics_power(
+        &mut self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: zbus::MessageHeader<'_>,
+        power: bool,
+    ) -> zbus::fdo::Result<()> {
+        authorize(connection, &header, GRAPHICS_POLICY).await?;
+        // Powering the GPU on or off must not overlap a mode change.
+        let _busy = FlagGuard::acquire(&self.mode_change_busy).ok_or_else(mode_change_busy_error)?;
         let g = self.lock_graphics()?;
         g.set_power(power).map_err(zbus_error_from_display)
     }
 
-    async fn auto_graphics_power(&mut self) -> zbus::fdo::Result<()> {
-        let g = self.lock_graphics()?;
-        g.auto_power().map_err(zbus_error_from_display)
+    async fn auto_graphics_power(
+        &mut self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: zbus::MessageHeader<'_>,
+    ) -> zbus::fdo::Result<()> {
+        authorize(connection, &header, GRAPHICS_POLICY).await?;
+        self.apply_auto_graphics_power()
     }
 
     #[dbus_interface(out_args("start", "end"))]
@@ -820,41 +952,14 @@ impl System76Power {
         get_charge_thresholds().map_err(zbus_error_from_display)
     }
 
-    async fn set_charge_thresholds(&mut self, thresholds: (u8, u8)) -> zbus::fdo::Result<()> {
-        let connection = zbus::Connection::system().await?;
-        let polkit = zbus_polkit::policykit1::AuthorityProxy::new(&connection)
-            .await
-            .context("could not connect to polkit authority daemon")
-            .map_err(zbus_error_from_display)?;
-
-        let pid = std::process::id();
-
-        let permitted = if pid == 0 {
-            true
-        } else {
-            let subject = zbus_polkit::policykit1::Subject::new_for_owner(pid, None, None)
-                .context("could not create policykit1 subject")
-                .map_err(zbus_error_from_display)?;
-
-            polkit
-                .check_authorization(
-                    &subject,
-                    THRESHOLD_POLICY,
-                    &std::collections::HashMap::new(),
-                    Default::default(),
-                    "",
-                )
-                .await
-                .context("could not check policykit authorization")
-                .map_err(zbus_error_from_display)?
-                .is_authorized
-        };
-
-        if permitted {
-            set_charge_thresholds(thresholds).map_err(zbus_error_from_display)
-        } else {
-            Err(zbus_error_from_display("Operation not permitted by Polkit"))
-        }
+    async fn set_charge_thresholds(
+        &mut self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: zbus::MessageHeader<'_>,
+        thresholds: (u8, u8),
+    ) -> zbus::fdo::Result<()> {
+        authorize(connection, &header, THRESHOLD_POLICY).await?;
+        set_charge_thresholds(thresholds).map_err(zbus_error_from_display)
     }
 
     #[dbus_interface(out_args("profiles"))]
@@ -902,6 +1007,53 @@ impl System76Power {
 
 struct UPowerPowerProfiles(Arc<Mutex<PowerDaemon>>);
 
+/// Limits on profile holds, which any local user may request.
+const MAX_HOLDS: usize = 256;
+const MAX_HOLDS_PER_CALLER: usize = 16;
+const MAX_HOLD_TEXT: usize = 256;
+
+/// The unique bus name of the caller of the message with `header`.
+fn sender_of(header: &zbus::MessageHeader<'_>) -> zbus::fdo::Result<String> {
+    header
+        .sender()
+        .ok()
+        .flatten()
+        .map(ToString::to_string)
+        .ok_or_else(|| zbus::fdo::Error::AccessDenied("request has no sender".into()))
+}
+
+/// Drops the profile holds of callers that leave the bus without releasing
+/// them, so a hold never outlives the program that asked for it.
+async fn release_holds_of_vanished_callers(
+    connection: zbus::Connection,
+    daemon: Arc<Mutex<PowerDaemon>>,
+) -> zbus::Result<()> {
+    use futures_lite::StreamExt;
+
+    let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
+    // Only names that lost their owner (empty new owner).
+    let mut vanished = dbus.receive_name_owner_changed_with_args(&[(2, "")]).await?;
+
+    while let Some(signal) = vanished.next().await {
+        let Ok(args) = signal.args() else { continue };
+        let name = args.name().as_str();
+
+        let released = {
+            let mut daemon = daemon.lock().await;
+            let before = daemon.held_profiles.len();
+            daemon.held_profiles.retain(|(.., owner)| owner != name);
+            before - daemon.held_profiles.len()
+        };
+
+        if released > 0 {
+            log::info!("{} left the bus; released its {} profile hold(s)", name, released);
+            UPowerPowerProfiles(daemon.clone()).apply_held_profile().await;
+        }
+    }
+
+    Ok(())
+}
+
 impl UPowerPowerProfiles {
     pub async fn apply_held_profile(&mut self) {
         let mut set_profile = "balanced";
@@ -926,11 +1078,27 @@ impl UPowerPowerProfiles {
     #[dbus_interface(out_args("cookie"))]
     async fn hold_profile(
         &mut self,
+        #[zbus(header)] header: zbus::MessageHeader<'_>,
         profile: &str,
         reason: &str,
         application_id: &str,
     ) -> zbus::fdo::Result<u32> {
+        let owner = sender_of(&header)?;
+
+        if reason.len() > MAX_HOLD_TEXT || application_id.len() > MAX_HOLD_TEXT {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "reason and application id are limited to {} bytes",
+                MAX_HOLD_TEXT
+            )));
+        }
+
         let mut this = self.0.lock().await;
+
+        let own = this.held_profiles.iter().filter(|(.., o)| *o == owner).count();
+        if own >= MAX_HOLDS_PER_CALLER || this.held_profiles.len() >= MAX_HOLDS {
+            return Err(zbus::fdo::Error::LimitsExceeded("too many profile holds".into()));
+        }
+
         let id = this.profile_ids;
 
         let profile_static = match profile {
@@ -940,8 +1108,8 @@ impl UPowerPowerProfiles {
             _ => return Err(zbus::fdo::Error::Failed(String::from("unknown power profile"))),
         };
 
-        this.profile_ids += 1;
-        this.held_profiles.push((id, profile_static, reason.into(), application_id.into()));
+        this.profile_ids = this.profile_ids.wrapping_add(1);
+        this.held_profiles.push((id, profile_static, reason.into(), application_id.into(), owner));
         drop(this);
 
         self.apply_held_profile().await;
@@ -949,10 +1117,20 @@ impl UPowerPowerProfiles {
         Ok(id)
     }
 
-    async fn release_profile(&mut self, cookie: u32) {
+    async fn release_profile(
+        &mut self,
+        #[zbus(header)] header: zbus::MessageHeader<'_>,
+        cookie: u32,
+    ) {
+        // A hold can only be released by the caller that took it.
+        let Ok(owner) = sender_of(&header) else { return };
         let mut this = self.0.lock().await;
 
-        if let Some(pos) = this.held_profiles.iter().position(|(id, ..)| *id == cookie) {
+        if let Some(pos) = this
+            .held_profiles
+            .iter()
+            .position(|(id, .., held_by)| *id == cookie && *held_by == owner)
+        {
             this.held_profiles.swap_remove(pos);
             drop(this);
 
@@ -1095,7 +1273,7 @@ pub async fn daemon() -> anyhow::Result<()> {
         mode_change_busy: Arc::new(AtomicBool::new(false)),
     };
 
-    match system76_daemon.auto_graphics_power().await {
+    match system76_daemon.apply_auto_graphics_power() {
         Ok(()) => (),
         Err(err) => {
             log::warn!("Failed to set automatic graphics power: {}", err);
@@ -1148,6 +1326,16 @@ pub async fn daemon() -> anyhow::Result<()> {
         .build()
         .await
         .context("unable to create system service for com.system76.PowerDaemon")?;
+
+    {
+        let connection = upp_connection.clone();
+        let daemon = system76_daemon.daemon.clone();
+        tokio::spawn(async move {
+            if let Err(why) = release_holds_of_vanished_callers(connection, daemon).await {
+                log::error!("no longer watching for callers leaving the bus: {}", why);
+            }
+        });
+    }
 
     system76_daemon.daemon.lock().await.connections =
         Some((connection.clone(), upp_connection, hadess_connection));
@@ -1223,7 +1411,7 @@ pub async fn daemon() -> anyhow::Result<()> {
                     crate::power_supply::PowerSource::AC => {
                         log::info!("AC adapter connected, checking for AC display mode");
                         if let Some(mode_spec) = &config.display_modes.ac_mode.clone() {
-                            if let Err(e) = crate::display::set_display_mode(mode_spec) {
+                            if let Err(e) = run_set_display_mode(mode_spec.clone()).await {
                                 log::error!("Failed to set AC display mode: {}", e);
                             } else {
                                 daemon.ac_display_locked = true;
@@ -1238,7 +1426,7 @@ pub async fn daemon() -> anyhow::Result<()> {
                         daemon.ac_display_locked = false;
                         log::info!("AC display lock cleared — charger unplugged");
                         if let Some(mode_spec) = &config.display_modes.battery_mode.clone() {
-                            if let Err(e) = crate::display::set_display_mode(mode_spec) {
+                            if let Err(e) = run_set_display_mode(mode_spec.clone()).await {
                                 log::error!("Failed to set battery display mode: {}", e);
                             } else {
                                 log::info!("Battery display mode successfully applied");
@@ -1300,6 +1488,9 @@ pub async fn daemon() -> anyhow::Result<()> {
         log::warn!("Power monitoring channel closed, auto-switching stopped");
     });
 
+    // Session display polling runs apart from the main loop (fan control).
+    tokio::spawn(display_poll_loop(system76_daemon.daemon.clone()));
+
     // Spawn hid backlight daemon
     let _hid_backlight = thread::spawn(hid_backlight::daemon);
     let mut fan_daemon = FanDaemon::new(nvidia_exists);
@@ -1337,8 +1528,6 @@ pub async fn daemon() -> anyhow::Result<()> {
                 drop(daemon);
                 system76_daemon.emit_active_profile_changed().await;
             }
-
-            system76_daemon.daemon.lock().await.poll_display().await;
 
             fan_daemon.step();
 

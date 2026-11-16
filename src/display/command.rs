@@ -5,9 +5,12 @@
 //! Running display tools (`gnome-randr`, `xrandr`, `hyprctl`, `wlr-randr`, …) as
 //! the session user from the privileged daemon.
 
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 
@@ -16,6 +19,15 @@ use crate::errors::DisplayError;
 
 /// `PATH` for the child when the daemon itself has none.
 const FALLBACK_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// How long a display tool may run. They normally answer in milliseconds.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How much a display tool may print per stream; real output is a few KiB.
+const MAX_OUTPUT: usize = 1 << 20;
+/// How often a running tool is checked for completion.
+const WAIT_POLL: Duration = Duration::from_millis(10);
+/// How long to wait for the output of a tool that has already exited.
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 
 /// Build a command that runs as the session user with the session environment.
 ///
@@ -46,6 +58,10 @@ fn user_command(ctx: &SessionContext, program: &str, args: &[&str]) -> Command {
 
 /// Run an external program as the session user and return its output, whatever
 /// its exit status.
+///
+/// The tool talks to a compositor the session user controls, so the daemon
+/// never trusts it to finish or to be brief: it is killed after
+/// [`HELPER_TIMEOUT`] and may print at most [`MAX_OUTPUT`] bytes per stream.
 pub(super) fn run_as_user(
     ctx: &SessionContext,
     program: &str,
@@ -53,10 +69,87 @@ pub(super) fn run_as_user(
 ) -> Result<Output, io::Error> {
     log::debug!("Running as {}: {}", ctx.account.name, command_line(program, args));
 
-    let output = user_command(ctx, program, args).output()?;
+    let output = run_bounded(user_command(ctx, program, args), HELPER_TIMEOUT, MAX_OUTPUT)
+        .map_err(|why| io::Error::new(why.kind(), format!("{}: {}", program, why)))?;
     log::trace!("{} stdout:\n{}", program, String::from_utf8_lossy(&output.stdout));
 
     Ok(output)
+}
+
+/// Read `stream` to its end on a thread, keeping at most `limit` bytes.
+///
+/// Reading stops (and the pipe closes) past the limit, which is reported as
+/// an error. The result arrives on the returned channel.
+fn capture<R: Read + Send + 'static>(stream: R, limit: usize) -> Receiver<io::Result<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel();
+
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let result = stream.take(limit as u64 + 1).read_to_end(&mut buffer).and_then(|_| {
+            if buffer.len() > limit {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "too much output"))
+            } else {
+                Ok(buffer)
+            }
+        });
+        let _ = tx.send(result);
+    });
+
+    rx
+}
+
+/// Run `cmd` to completion, killing it (and its process group) when it runs
+/// longer than `timeout`, and failing when a stream exceeds `max_output`.
+fn run_bounded(mut cmd: Command, timeout: Duration, max_output: usize) -> io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Its own process group, so helpers it starts are killed with it.
+        .process_group(0)
+        .spawn()?;
+
+    let stdout = capture(child.stdout.take().expect("stdout is piped"), max_output);
+    let stderr = capture(child.stderr.take().expect("stderr is piped"), max_output);
+
+    let deadline = Instant::now() + timeout;
+    let kill = |child: &mut Child| {
+        // SAFETY: plain syscall; the child is its own process group leader
+        // and has not been reaped yet, so the id cannot have been reused.
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(WAIT_POLL),
+            Ok(None) => {
+                kill(&mut child);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("no result after {:?}", timeout),
+                ));
+            }
+            Err(why) => {
+                kill(&mut child);
+                return Err(why);
+            }
+        }
+    };
+
+    // The child has exited, so its pipes are closed unless a process it left
+    // behind still holds them; do not wait on that one for long either.
+    let collect = |rx: Receiver<io::Result<Vec<u8>>>| {
+        rx.recv_timeout(OUTPUT_GRACE)
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "output never ended"))?
+    };
+
+    let stdout = collect(stdout)?;
+    let stderr = collect(stderr)?;
+
+    Ok(Output { status, stdout, stderr })
 }
 
 fn command_line(program: &str, args: &[&str]) -> String {
@@ -178,5 +271,39 @@ mod tests {
             }
             other => panic!("expected CommandFailed, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_run_bounded_kills_a_tool_that_never_finishes() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+
+        let started = Instant::now();
+        let error = run_bounded(cmd, Duration::from_millis(200), 1024).expect_err("times out");
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_run_bounded_rejects_too_much_output() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 100000 /dev/zero"]);
+
+        let error = run_bounded(cmd, Duration::from_secs(10), 1024).expect_err("too much");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn test_run_bounded_returns_output_and_status() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2; exit 3"]);
+
+        let output = run_bounded(cmd, Duration::from_secs(10), 1024).expect("runs");
+
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
     }
 }
