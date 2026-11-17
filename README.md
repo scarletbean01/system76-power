@@ -16,6 +16,7 @@ This fork extends the original [System76 power management daemon](https://github
 - [Power Profiles](#power-profiles)
 - [Configuration](#configuration)
 - [Charge Thresholds](#charge-thresholds)
+- [Authorization](#authorization)
 - [CLI Reference](#cli-reference)
 - [Desktop Environment Compatibility](#desktop-environment-compatibility)
 - [Troubleshooting](#troubleshooting)
@@ -34,11 +35,12 @@ This fork extends the original [System76 power management daemon](https://github
 | **Runtime GPU Switching** | Switch graphics modes without rebooting |
 | **dGPU Runtime D3** | `NVreg_DynamicPowerManagement=0x02` for hybrid/compute modes |
 | **Charge Thresholds** | Generic `charge_control_*` sysfs or Lenovo `conservation_mode` |
-| **`doctor` Audit** | Read-only per-knob `OK`/`DRIFT`/`SKIP` report; works without root or daemon |
+| **`doctor` Audit** | Read-only `OK`/`DRIFT`/`SKIP` report for every setting; needs no root and works with the daemon stopped |
 | **SIGHUP Reload** | Re-read the config and re-apply the active profile without restarting |
 | **KDE Wayland Support** | Display management for KDE Plasma via `kscreen-doctor` |
 | **AMD P-State Fixes** | Proper frequency scaling for `amd-pstate` and `amd-pstate-epp` drivers |
 | **RyzenAdj Integration** | Fine-grained AMD CPU power limit control |
+| **Caller Authorization** | polkit checks who is asking before graphics changes and charge-threshold changes |
 
 ---
 
@@ -48,9 +50,14 @@ Automatically switch power profiles based on AC adapter connection state.
 
 ### How It Works
 
-- Uses **Netlink kernel events** for instant detection (no polling)
-- Zero CPU usage when idle — event-driven architecture
-- Hardware interrupt notifications from the kernel power_supply subsystem
+- The kernel tells the daemon when a power supply changes (**Netlink uevents**).
+  There is no polling: the daemon sleeps until something happens.
+- You are on AC when any external power supply is online. That means `Mains`,
+  any `USB*` type (`USB`, `USB_C`, `USB_PD`, … — this is how USB-C chargers show
+  up) or `Wireless`.
+- Batteries of mice, keyboards and other peripherals (`scope = Device`) are ignored.
+- Power supplies can appear and disappear, for example a USB-C charger that only
+  exists in sysfs while it is plugged in. The daemon re-checks after every change.
 
 ### Behavior
 
@@ -61,7 +68,16 @@ Automatically switch power profiles based on AC adapter connection state.
 
 ### Manual Override
 
-Manual profile changes temporarily disable auto-switching until the next AC power state change. This allows you to override the automatic choice when needed.
+If you pick a profile by hand, the daemon keeps it until you next plug in or
+unplug the charger. At that point auto-switching takes over again: unplugging
+switches to Battery, plugging in switches to Balanced.
+
+### Refresh Rate on AC
+
+While the charger is plugged in, the display stays at the Balanced refresh rate
+(the AC display lock), even if you switch profiles by hand. Unplugging always
+releases the lock, and the active profile's refresh rate is applied, even when
+the profile itself does not change.
 
 ### Configuration
 
@@ -83,7 +99,8 @@ Manage display refresh rates and resolutions based on power profiles or AC state
 | GNOME Wayland | `gnome-randr` | ✅ Full support |
 | KDE Plasma Wayland | `kscreen-doctor` | ✅ Full support |
 | X11 (any DE) | `xrandr` | ✅ Full support |
-| Sway, Hyprland, etc. | — | ⚠️ Detection only |
+| Hyprland | `hyprctl` | ✅ Full support |
+| Sway and other wlroots compositors | `wlr-randr` | ✅ Full support |
 
 ### Method 1: Profile-Based Refresh Rate
 
@@ -98,6 +115,8 @@ performance = 165   # Hz when on performance profile
 ```
 
 **Use case:** You want the display to match your power profile. When you manually switch to Performance mode for gaming, the refresh rate increases automatically.
+
+> **AC display lock:** When `[auto_switch]` is enabled and the laptop is plugged into AC power, the daemon pins the AC refresh rate (or `[display_modes]` AC mode) for as long as the charger stays connected. Manual profile changes while plugged in will not lower the refresh rate. Unplugging the charger clears this lock and applies the active profile's refresh rate.
 
 ### Method 2: AC-Based Display Mode Switching
 
@@ -138,6 +157,24 @@ Get available mode strings from:
 - **VRR support** — preserves Variable Refresh Rate when available
 - **Fuzzy matching** — tolerates minor refresh rate differences (e.g., 60.002 matches 60)
 - **Built-in display detection** — automatically finds eDP/LVDS laptop displays
+- **Session follow-up** — the profile's refresh rate is re-applied when a
+  graphical session starts or restarts, and transient failures are retried
+
+### How Display Tools Are Run
+
+The daemon runs as root. The display tools (`gnome-randr`, `xrandr`, `hyprctl`, …)
+talk to your compositor, which runs as you. So the daemon does not trust them:
+
+- **They run as your user, not as root.** They get a clean environment with only
+  the session variables they need.
+- **They have a time limit.** A tool that takes longer than 10 seconds is killed.
+- **They have an output limit.** A tool may print at most 1 MiB.
+- **One change at a time.** Display changes run in order, so an old, slow change
+  can never overwrite a newer one.
+- **Fans never wait for them.** If your compositor hangs, fan control keeps
+  running. A profile switch waits at most for the one tool that is already running.
+
+If a tool hits a limit, the daemon logs the error and tries again later.
 
 ---
 
@@ -146,6 +183,9 @@ Get available mode strings from:
 Switch graphics modes **without rebooting** on supported hardware.
 
 ### Usage
+
+You do not need `sudo` when you are logged in at the machine. You do need it
+over SSH or from another session. See [Authorization](#authorization).
 
 ```bash
 # Switch to integrated graphics (no reboot required)
@@ -163,18 +203,52 @@ system76-power graphics runtime --status
 
 ### Options
 
-- `--wait`: Subscribes to D-Bus completion and failure signals (`GraphicsModeChanged`, `GraphicsSwitchFailed`, `GraphicsInitramfsDone`) and blocks until the switch and initramfs rebuild finish. Returns right away for a no-op switch, which has no rebuild. Warns if the display manager could not be restarted. Ideal for scripts, TTYs, or SSH sessions.
-- `--status`: Queries `/run/system76-power/graphics-switch.json` via D-Bus and displays the detailed report of the most recent switch (stage reached, success, rollback status, restarted DM, `dm_restart_error` if the display manager failed to come back). `in_progress` stays `true` until the background initramfs rebuild has finished.
+- `--wait`: Wait until the switch **and** the initramfs rebuild are finished.
+  Useful in scripts, on a TTY or over SSH. It returns at once if there was
+  nothing to change, and it warns if the display manager could not be restarted.
+  It listens for the D-Bus signals `GraphicsModeChanged`, `GraphicsSwitchFailed`
+  and `GraphicsInitramfsDone`.
+- `--status`: Show the report of the last switch: the stage it reached, whether
+  it succeeded, whether it was rolled back, and whether the display manager came
+  back (`dm_restart_error` if not). `in_progress` stays `true` until the
+  initramfs rebuild is done. The report is stored in
+  `/run/system76-power/graphics-switch.json`.
 
 ### How It Works
 
-1. **Synchronous Validation & Planning**: The daemon validates the target mode (unknown mode names are rejected with `InvalidArgs`), verifies hardware switchability, probes live driver and connector status, and evaluates the `[graphics] runtime_restart_dm` policy. Incompatible requests or no-ops (`from == to`) return immediately without touching hardware.
-2. **Concurrency Guard**: Only one graphics mode change (runtime or boot-time) runs at a time, from validation until its initramfs rebuild and final status write finish. Other graphics queries are refused only while hardware is being switched (`switch_in_progress`).
-3. **Display Manager Management**: Managed through an RAII `DmGuard` that restores or restarts the detected display manager (GDM, SDDM, LightDM, greetd) on both success and error. A failed restart is retried once, then reported (`dm_restart_error`) instead of counted as a success.
-4. **Framebuffer & Console Safety**: VT consoles are resolved dynamically; only NVIDIA-bound framebuffers are unbound, preserving iGPU text console output (TTYs) throughout the switch.
-5. **Driver Teardown & Bring-up**: Unloads or loads NVIDIA drivers (teardown checks `/proc/modules` and aborts if any NVIDIA module is still loaded), sets DRM modeset parameters (`nvidia-drm modeset=1`), loads `nvidia_uvm`, settles udev events, and polls for DRM card readiness.
-6. **Automatic Rollback**: If any intermediate stage fails, the daemon automatically restores the configuration files and NVIDIA unit enablement captured before the switch, exactly as they were (so a pending boot-time mode selection survives), unloads partially loaded modules, unbinds/removes discrete devices if needed, and starts the display manager.
-7. **Background Initramfs Rebuild**: After the live switch succeeds, the initramfs is rebuilt asynchronously in the background so that the next boot remains in sync.
+1. **Check first, change nothing yet.** The daemon checks the mode name (unknown
+   names get `InvalidArgs`), checks that you are allowed to switch, and looks at
+   the current state: which drivers are loaded and which display connectors are
+   in use. If there is nothing to do (`from == to`) or the switch is not
+   possible, it stops here and touches no hardware.
+2. **Never remove the GPU that drives your screen.** If a display is connected
+   to the dGPU, the switch is refused. If the daemon cannot read a connector, or
+   cannot tell which GPU drives it, the switch is also refused. It does not guess.
+3. **One switch at a time.** Only one graphics mode change (runtime or
+   boot-time) runs at once, until its initramfs rebuild has finished. Other
+   graphics queries are refused only while the hardware is being switched.
+4. **The display manager comes back.** The daemon stops the display manager
+   (GDM, SDDM, LightDM, greetd) when needed and starts it again afterwards,
+   whether the switch worked or failed. If the restart fails, it tries once more
+   and then reports `dm_restart_error`.
+5. **Your text consoles keep working.** Only framebuffers that belong to the
+   NVIDIA GPU are unbound, so the TTYs on the iGPU stay usable.
+6. **Drivers are unloaded and loaded.** On teardown the NVIDIA modules and
+   `nouveau` are unloaded. If any of them is still listed in `/proc/modules`, the
+   switch stops instead of pulling the device away. On bring-up the daemon loads
+   the drivers with `nvidia-drm modeset=1`, loads `nvidia_uvm`, waits for udev
+   and waits for the DRM card to appear.
+7. **Failures are rolled back.** If a step fails, the daemon puts back the
+   configuration files and the NVIDIA systemd unit states exactly as they were,
+   unloads what it had loaded, and starts the display manager. If the driver
+   cannot be unloaded during rollback, the GPU is left attached, because
+   something is still using it, and the rollback is reported as incomplete.
+8. **GPU power management is set a little later.** `power/control` is written
+   five seconds after bring-up. Doing it earlier can suspend the GPU before the
+   driver is ready. If another switch or power change starts in the meantime, the
+   old pending write is dropped.
+9. **The initramfs is rebuilt in the background** after a successful switch, so
+   the next boot uses the same mode.
 
 ### Display Manager Restart Policy
 
@@ -186,18 +260,23 @@ Configure how the display manager is handled in `/etc/system76-power.conf`:
 runtime_restart_dm = "always"
 ```
 
-- `always`: Stops and restarts the display manager on every runtime switch.
-- `auto`: Skips stopping/restarting the display manager when hardware teardown is not needed (e.g., Integrated → Hybrid on Wayland compositors with dynamic offload).
-- `never`: Never stops or restarts the display manager. Fails early with an error if active users or processes hold the GPU during required teardown, or if that cannot be determined (processes are found by scanning `/proc`).
+- `always`: Stop and restart the display manager on every runtime switch.
+- `auto`: Only do it when drivers have to be unloaded. For example, Integrated →
+  Hybrid on a Wayland compositor does not need it.
+- `never`: Never stop or restart the display manager. If drivers have to be
+  unloaded while a process still uses the GPU, the switch fails early. It also
+  fails if the daemon cannot tell (it finds the processes by scanning `/proc`).
 
 ### Discrete Mode (Reboot Required)
 
-Runtime switching to `nvidia` (discrete) mode is not supported because Wayland compositors keep the boot GPU primary. To use discrete mode, run `sudo system76-power graphics nvidia` and reboot.
+You cannot switch to `nvidia` (discrete) mode at runtime, because Wayland
+compositors keep using the GPU they started on. Run
+`sudo system76-power graphics nvidia` and reboot instead.
 
 ### D-Bus Interface
 
 ```
-Method: SetGraphicsRuntime(vendor: &str)
+Method: SetGraphicsRuntime(vendor: &str) — the caller must be authorized
 Method: GetGraphicsSwitchStatus() -> (status: &str)
 Signal: GraphicsModeChanged(mode: &str) — emitted when live switch completes
 Signal: GraphicsSwitchFailed(target: &str, stage: &str, error: &str, rolled_back: bool)
@@ -219,6 +298,34 @@ sudo system76-power graphics hybrid
 sudo system76-power graphics nvidia
 sudo system76-power graphics compute
 ```
+
+These commands do not leave a half-finished change behind:
+
+- Each configuration file is written to a temporary file first and then renamed
+  into place (an atomic write). A full disk or a crash cannot leave a
+  half-written file.
+- If writing the configuration or rebuilding the initramfs fails, the previous
+  configuration and NVIDIA systemd unit states are restored. You never end up
+  with a mode selected for the next boot whose initramfs was not built.
+
+### Discrete GPU Power
+
+```bash
+system76-power graphics power          # show the current state
+system76-power graphics power auto     # do what the current mode needs
+system76-power graphics power on
+system76-power graphics power off
+```
+
+`power off` removes the dGPU from the PCI bus. There is no teardown and no
+rollback, so the daemon only does it when nothing can be using the GPU:
+
+- the graphics mode is integrated (no NVIDIA or `nouveau` driver loaded),
+- no display is connected to a dGPU connector,
+- no process has the device open.
+
+Otherwise it refuses. Switch to integrated graphics first. Power changes are
+also refused while a graphics mode change is running.
 
 ### Integrated
 
@@ -293,13 +400,41 @@ runtime PM, Bluetooth blocking) is configurable per profile through the
 `[usb] [audio] [wifi] [pci] [radio]` sections — see [Configuration](#configuration).
 Run `system76-power doctor` to verify what actually took effect.
 
+A profile switch applies every setting it can. If the kernel rejects some of
+them (for example a CPU governor, EPP, frequency limit or boost write), the
+switch reports those errors instead of claiming success. The profile is still
+set as the active one.
+
+### CPU Frequency Policy
+
+Which governor is used depends on the CPU scaling driver. The daemon tries the
+governors in the order shown and keeps the first one the kernel accepts. A
+governor that is built as a kernel module is loaded when its name is written.
+
+| Driver | Battery | Balanced | Performance |
+|--------|---------|----------|-------------|
+| `amd-pstate-epp`, `intel_pstate` (active mode) | `powersave` + EPP | `powersave` + EPP | `performance` |
+| `amd-pstate` (passive/guided mode) | `conservative`, `schedutil`, `ondemand` | `ondemand`, `schedutil`, `conservative` | `performance` |
+| others (`acpi-cpufreq`, `intel_cpufreq`, …) | `conservative`, `schedutil`, `ondemand` | `schedutil`, `ondemand`, `conservative` | `performance` |
+
+Good to know:
+
+- `powersave` means two different things. On the active-mode drivers it still
+  scales with load. On every other driver it locks the CPU at its lowest
+  frequency, so the daemon never uses it there.
+- EPP (`energy_performance_preference`) is set on `amd-pstate-epp`. You can
+  choose the battery value with `[cpu] battery_epp`.
+- The frequency cap is calculated while turbo/boost is allowed. When you leave
+  the Battery profile, you get the full turbo range back.
+
 ### Battery
 
 Optimized for maximum battery life:
 
 - Dirty writeback increased to 30s
 - CPU frequency capped at 60% (~2.7GHz typical)
-- Intel P-State: `max_perf_pct=25`, `no_turbo=true`
+- Intel P-State: `max_perf_pct=60`, `no_turbo=true`
+- CPU boost disabled
 - PCIe ASPM set to `powersupersave`
 - Screen brightness reduced
 - Keyboard backlight off
@@ -356,7 +491,7 @@ so changes to any section below take effect at once.
 # When enabled:
 #   - AC connected  → Balanced profile
 #   - AC disconnected → Battery profile
-# Manual profile changes temporarily disable auto-switching until next AC change
+# A manual profile change lasts until the next plug/unplug, then auto-switching resumes
 enabled = true
 
 
@@ -561,6 +696,57 @@ system76-power charge-thresholds --list-profiles
 Built-in profiles: `full_charge` (90–100%), `balanced` (86–90%), `max_lifespan`
 (50–60%).
 
+Reading the thresholds needs no special rights. Changing them needs an
+administrator (see [Authorization](#authorization)).
+
+While it updates the thresholds, the daemon briefly sets the end threshold to
+100%. If the firmware then rejects one of your values, the daemon puts the
+previous thresholds back, so the battery is not left charging to 100%.
+
+---
+
+## Authorization
+
+The daemon runs as root, and every local user can reach it over the system
+D-Bus. Some requests can disturb other users or the hardware, so the daemon asks
+**polkit** whether the caller is allowed. It checks the process that made the
+request. Root is always allowed.
+
+| polkit action (`com.system76.powerdaemon.*`) | D-Bus methods | Logged in at the machine | SSH or inactive session |
+|---|---|---|---|
+| `set-graphics` | `SetGraphics`, `SetGraphicsRuntime`, `SetGraphicsPower`, `AutoGraphicsPower` | allowed | administrator password |
+| `set-charge-thresholds` | `SetChargeThresholds` | administrator password | administrator password |
+
+Things to know:
+
+- **No password prompt available?** On a TTY or over SSH there is no polkit
+  agent to ask you. Use `sudo`.
+- **Choosing a power profile and all queries are open to every local user**,
+  the same as with `power-profiles-daemon`.
+- **You can change the defaults.** They are in
+  `/usr/share/polkit-1/actions/com.system76.PowerDaemon.policy`. Override them
+  with a rule in `/etc/polkit-1/rules.d/`. This example asks for a password for
+  every graphics change:
+
+```js
+polkit.addRule(function(action, subject) {
+    if (action.id == "com.system76.powerdaemon.set-graphics") {
+        return polkit.Result.AUTH_ADMIN;
+    }
+});
+```
+
+### Profile Holds
+
+A program can ask the daemon to keep a profile for as long as it runs. This is
+`HoldProfile` on `org.freedesktop.UPower.PowerProfiles`, used for example by
+`powerprofilesctl launch`. A hold belongs to the D-Bus connection that asked for it:
+
+- When that program leaves the bus (it exits or crashes), its holds are released.
+- Only the program that took a hold can release it.
+- There are limits: 16 holds per program, 256 in total, and 256 bytes each for
+  the reason and the application id.
+
 ---
 
 ## CLI Reference
@@ -579,28 +765,38 @@ system76-power profile performance
 
 ### Doctor
 
-Audit that the configured power settings are actually in effect. `doctor` is
-read-only, needs no root, and talks to neither the daemon nor D-Bus, so it also
-works while the daemon is stopped. Every knob is reported as `OK` (in effect),
-`DRIFT` (configured but not in effect) or `SKIP` (not auditable on this system);
-the exit code is `1` when at least one knob drifted.
+Check that the configured power settings are really in effect. `doctor` only
+reads; it changes nothing and needs no root.
+
+Each setting gets one of three results:
+
+- `OK` — the setting is in effect.
+- `DRIFT` — it is configured, but not in effect.
+- `SKIP` — it cannot be checked on this system.
+
+The exit code is `1` if at least one setting drifted.
 
 ```bash
 system76-power doctor
 ```
 
 ```
-Active profile: Battery (from /sys/firmware/acpi/platform_profile=low-power)
+Active profile: Battery (reported by the power daemon)
 OK     ACPI platform profile: low-power (expected low-power)
 DRIFT  CPU boost: 1 (expected 0)
 SKIP   SMU/ryzenadj limits: requires root to read the SMU table
 2 OK, 1 DRIFT, 1 SKIP
 ```
 
-The active profile is inferred from `/sys/firmware/acpi/platform_profile`;
-without platform-profile support it falls back to the power-supply state when
-`[auto_switch]` is enabled, and profile-dependent knobs report `SKIP` when the
-profile cannot be determined.
+`doctor` asks the running daemon which profile is active. Only the daemon knows
+if you picked a profile by hand.
+
+If the daemon does not answer within two seconds (for example because it is
+stopped), `doctor` still works. It then estimates the profile from
+`/sys/firmware/acpi/platform_profile`, or, without platform-profile support,
+from the power supply state when `[auto_switch]` is enabled. The first line of
+the report tells you (`daemon did not answer; estimated from …`). If the profile
+cannot be determined, the settings that depend on it report `SKIP`.
 
 ### Graphics
 
@@ -627,7 +823,14 @@ system76-power graphics runtime --status
 
 # Check switchable graphics capability
 system76-power graphics switchable
+
+# Query or set discrete GPU power (off is refused unless it is safe)
+system76-power graphics power
+system76-power graphics power auto
 ```
+
+You only need `sudo` over SSH or from another session. See
+[Authorization](#authorization).
 
 ### Daemon
 
@@ -651,8 +854,8 @@ sudo system76-power daemon --verbose
 | KDE Plasma X11 | ✅ | ✅ | ✅ | Uses `xrandr` |
 | XFCE | ✅ | ✅ | ✅ | Uses `xrandr` |
 | MATE | ✅ | ✅ | ✅ | Uses `xrandr` |
-| Sway | ✅ | ⚠️ | ✅ | Display modes not yet implemented |
-| Hyprland | ✅ | ⚠️ | ✅ | Display modes not yet implemented |
+| Sway / wlroots | ✅ | ✅ | ✅ | Uses `wlr-randr` |
+| Hyprland | ✅ | ✅ | ✅ | Uses `hyprctl` |
 
 ### Required Tools
 
@@ -661,6 +864,8 @@ sudo system76-power daemon --verbose
 | GNOME Wayland | `gnome-randr` | `pip install gnome-randr` or system package |
 | KDE Wayland | `kscreen-doctor` | Included with KDE Plasma |
 | X11 | `xrandr` | Included with X.Org |
+| Hyprland | `hyprctl` | Included with Hyprland |
+| Sway / wlroots | `wlr-randr` | System package |
 
 ---
 
@@ -720,6 +925,19 @@ sudo system76-power daemon --verbose
    # Ensure [auto_switch] enabled = true
    ```
 
+### "not authorized" / "AccessDenied" errors
+
+Graphics changes and charge-threshold changes are checked by polkit (see
+[Authorization](#authorization)).
+
+- Over SSH, on a TTY, or anywhere without a polkit agent: run the command with `sudo`.
+- If it also fails on your desktop, check that the policy file is installed
+  (`sudo make install` installs it) and that polkit is running:
+
+```bash
+pkaction --action-id com.system76.powerdaemon.set-graphics --verbose
+```
+
 ### Runtime GPU switching fails
 
 1. **Check for processes using NVIDIA:**
@@ -736,8 +954,34 @@ sudo system76-power daemon --verbose
 
 3. **Check kernel module status:**
    ```bash
-   lsmod | grep nvidia
+   lsmod | grep -E "nvidia|nouveau"
    ```
+
+4. **"cannot tell whether a display is connected to the discrete GPU":**
+   the daemon could not read a connector under `/sys/class/drm`, or could not
+   tell which GPU drives it. It refused the switch so that it would not remove
+   the GPU that drives your screen. The message names the path. Check that path
+   and the kernel log.
+
+### `graphics power off` is refused
+
+The dGPU is only powered off when nothing can be using it: integrated mode, no
+display on its connectors, no process holding it. Switch to integrated graphics
+first:
+
+```bash
+system76-power graphics runtime integrated
+```
+
+### Collecting diagnostics
+
+```bash
+./gpu-perf-diagnostic.sh [output-file]
+```
+
+The output file must not exist yet. The script creates it itself and refuses a
+path that already exists, including a symlink. This makes it safe to run with
+`sudo` in a directory that other users can write to.
 
 ### AMD P-State not working correctly
 

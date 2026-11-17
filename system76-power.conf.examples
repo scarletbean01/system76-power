@@ -24,9 +24,8 @@
 # Default: enabled = true
 #
 # BEHAVIOR NOTES:
-# - Manual profile changes temporarily disable auto-switching until the
-#   next AC power state change (plug/unplug). This allows you to override
-#   the automatic choice when needed.
+# - A profile picked by hand is kept until the next plug/unplug. Then
+#   auto-switching takes over again (unplug -> Battery, plug in -> Balanced).
 # - Auto-switching works in conjunction with display modes (see below)
 # - An AC change is composite: if [display_modes] is enabled the display mode
 #   is applied first, and the profile switch (with its refresh rate change)
@@ -317,7 +316,7 @@ battery_epp = "power"
 #
 # 4. Auto-switching not working:
 #    - Check that auto_switch enabled = true
-#    - Manual profile changes disable auto-switch until next AC change
+#    - A manual profile change lasts until the next plug/unplug
 #    - Check logs for "Auto-switching is enabled" message
 #
 # 5. Changes not taking effect:

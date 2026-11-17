@@ -28,6 +28,24 @@ Tasks which test the behavior of the CLI client.
     - [ ] Switching from Compute to NVIDIA
     - [ ] Switching from Compute to Hybrid
     - [ ] Discrete graphics power state can be queried and set
+    - [ ] `graphics power off` is refused outside integrated mode, with a
+          display on a dGPU connector, or with a process holding the GPU
+- [ ] Authorization (polkit)
+    - [ ] Graphics changes work without `sudo` from the active local session
+    - [ ] Graphics changes from SSH / an inactive session as a non-root user
+          are denied (or prompt for an administrator)
+    - [ ] `charge-thresholds <start> <end>` prompts for an administrator as a
+          normal user, works with `sudo`; querying needs no authorization
+    - [ ] Boot-time automatic graphics power still works (root, before polkit)
+- [ ] Profile holds
+    - [ ] `powerprofilesctl launch -p performance sleep 5` holds, then releases
+    - [ ] Killing the holder (`kill -9`) releases its hold
+- [ ] Display helpers
+    - [ ] Stalling the compositor (`kill -STOP`) does not stall fan control or
+          `system76-power profile`; the helper is killed after 10 seconds
+- [ ] Power source
+    - [ ] USB-C PD charger plug/unplug switches profiles
+    - [ ] `system76-power doctor` reports the profile selected by hand
 
 
 ### GNOME Shell
@@ -128,6 +146,10 @@ Tasks for verifying runtime (no-reboot) graphics switches on hardware.
     - [ ] Display manager restarted/restored
     - [ ] Config files and vendor mode reverted to previous mode
     - [ ] `system76-power graphics runtime --status` reports failure stage and `rolled_back: true`
+    - [ ] `power/control` settles to the previous mode's value after rollback
+- [ ] **M5b: Boot-time switch failure**
+    - [ ] A failing initramfs rebuild (`graphics hybrid`) restores the previous
+          modprobe/PRIME/Xorg files and NVIDIA unit states
 - [ ] **M6: No-Change / Idempotency**
     - [ ] Switching to the current mode (e.g. Integrated → Integrated) exits immediately without DM restart
 - [ ] **M7: No DM / Headless / TTY**

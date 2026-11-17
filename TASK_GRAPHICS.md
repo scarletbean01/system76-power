@@ -263,3 +263,46 @@ Before each run, check `system76-power graphics`, `lsmod | grep nvidia`, `cat /e
 - **Rollback can fail too.** It is best-effort and every step is logged. The `DmGuard` restart does not depend on rollback succeeding, so the user always gets a login screen back.
 - **The `SwitchOps` refactor is large.** Land Step 1 as a pure move with no behaviour change, check the diff, and only then build Steps 2–8 on top.
 - **The D-Bus semantics change (D3)** only affects this fork's own `SetGraphicsRuntime`. Upstream `SetGraphics` stays the same.
+
+---
+
+## 7. Follow-up: security and safety audit
+
+These changes were made after the plan above was finished. Where they differ
+from a step above, this section describes the current behaviour.
+
+- **Authorization.** `SetGraphics`, `SetGraphicsRuntime`, `SetGraphicsPower` and
+  `AutoGraphicsPower` need the polkit action
+  `com.system76.powerdaemon.set-graphics`. polkit checks the D-Bus caller. The
+  active local session is allowed; other callers need an administrator. Root
+  skips polkit. The daemon's own automatic power call at startup does not go
+  through D-Bus.
+- **The connector probe fails closed (Step 6.1).** `dgpu_display_connected` now
+  returns `io::Result<Option<String>>`. If a connector status cannot be read, or
+  a connected connector cannot be matched to a GPU, the result is
+  `DgpuDisplayUnknown` and the switch is refused. Before, this counted as "no
+  display".
+- **Power-off guard.** `Graphics::set_power(false)` does a raw unbind and
+  remove. It now returns `PowerOffUnsafe` unless the mode is integrated, no dGPU
+  connector is connected and no process holds the device. `SetGraphicsPower` and
+  `AutoGraphicsPower` also take the mode-change guard.
+- **Rollback keeps a busy GPU (Step 2.4).** If the modules cannot be unloaded
+  during rollback, the device is not unbound or removed.
+- **Deferred `power/control` write.** Each request has a generation number.
+  `apply_plan` and power-off cancel pending requests. Bring-up, and rollback to
+  a non-integrated mode, schedule a new one. A refused switch does not cancel
+  anything.
+- **`nouveau`** is now in `NVIDIA_MODULES`. It is unloaded on teardown and
+  checked in the "still loaded" verification, the same way `LiveState::probe`
+  and `get_vendor` already count it.
+- **Boot-time path (`set_vendor`).** Config files are written with
+  `write_atomic` (temporary file, then rename). The whole operation is wrapped
+  in a `ConfigSnapshot`. If the config write or the initramfs rebuild fails, the
+  files and the unit states are restored.
+- **`/proc/PID/maps`** is read as bytes. A mapped file with a non-UTF-8 name no
+  longer breaks the scan for processes that use the GPU.
+- **Sideband MMIO.** Register offsets that come from PADBAR are checked for
+  overflow, alignment and bounds. Reads and writes are volatile.
+
+Still true from section 6: rollback is best effort, and `Done` does not prove
+that PRIME rendering or every NVIDIA service works.
