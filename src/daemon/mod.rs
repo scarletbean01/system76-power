@@ -283,8 +283,6 @@ async fn display_poll_loop(daemon: Arc<Mutex<PowerDaemon>>) {
 
 struct PowerDaemon {
     initial_set:                 bool,
-    graphics:                    Arc<std::sync::Mutex<Graphics>>,
-    switch_in_progress:          Arc<AtomicBool>,
     /// The last applied profile; `None` until the initial profile is set.
     power_profile:               Option<Profile>,
     /// Profile holds: cookie, profile, reason, application id, and the
@@ -304,16 +302,25 @@ struct PowerDaemon {
     display_session:             Option<u64>,
 }
 
-impl PowerDaemon {
-    fn new() -> anyhow::Result<Self> {
-        let graphics = Arc::new(std::sync::Mutex::new(Graphics::new()?));
-        let switch_in_progress = Arc::new(AtomicBool::new(false));
-        let _ = crate::config::reload();
+/// What the daemon should do with the profile and refresh rate on a
+/// [`crate::power_supply::PowerSource`] event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PowerSourcePlan {
+    /// Profile to apply (`None` when `auto_switch` is off or the initial
+    /// startup event was suppressed by an early manual override).
+    switch_to:         Option<Profile>,
+    /// Re-apply the active profile's refresh rate because `ac_display_locked`
+    /// just cleared and no profile change is going to apply it.
+    reconcile_refresh: bool,
+    /// Set `ac_display_locked` once the target profile is active (AC with
+    /// profile-based refresh rate).
+    lock_ac_display:   bool,
+}
 
-        Ok(Self {
+impl PowerDaemon {
+    fn new(display_session: Option<u64>) -> Self {
+        Self {
             initial_set:                 false,
-            graphics,
-            switch_in_progress,
             power_profile:               None,
             held_profiles:               Vec::new(),
             profile_ids:                 0,
@@ -321,8 +328,8 @@ impl PowerDaemon {
             auto_switch_manual_override: false,
             ac_display_locked:           false,
             pending_refresh:             None,
-            display_session:             crate::display::session_fingerprint(),
-        })
+            display_session,
+        }
     }
 
     /// Arms the auto-switch override when a user switches profiles by hand
@@ -339,7 +346,11 @@ impl PowerDaemon {
 
     /// The active profile's refresh rate, if one should be applied now.
     fn profile_refresh_hz(&self) -> Option<u32> {
-        let refresh = crate::config::current().refresh_rate;
+        self.profile_refresh_hz_with(&crate::config::current())
+    }
+
+    fn profile_refresh_hz_with(&self, config: &crate::config::Config) -> Option<u32> {
+        let refresh = &config.refresh_rate;
         let profile = self.power_profile?;
 
         if !refresh.enabled || self.ac_display_locked {
@@ -353,6 +364,114 @@ impl PowerDaemon {
         };
 
         (hz > 0).then_some(hz)
+    }
+
+    /// The refresh rate the built-in display should have right now, if the
+    /// daemon manages it.
+    ///
+    /// Normally that is the active profile's rate. While the AC display lock
+    /// is held, profile switches do not change the rate, so it stays what the
+    /// lock pinned: the Balanced rate, which the AC auto-switch applied (or
+    /// tried to, e.g. before anyone had logged in). With AC display modes
+    /// enabled, the configured AC mode owns the display instead.
+    fn desired_refresh_hz(&self) -> Option<u32> {
+        self.desired_refresh_hz_with(&crate::config::current())
+    }
+
+    fn desired_refresh_hz_with(&self, config: &crate::config::Config) -> Option<u32> {
+        if !self.ac_display_locked {
+            return self.profile_refresh_hz_with(config);
+        }
+
+        let hz = config.refresh_rate.balanced;
+
+        (config.refresh_rate.enabled && !config.display_modes.enabled && hz > 0).then_some(hz)
+    }
+
+    /// The charger was unplugged (or auto-switching was turned off): profile
+    /// switches control the refresh rate again. Returns whether the lock was
+    /// held.
+    fn release_ac_display_lock(&mut self) -> bool {
+        let was_locked = std::mem::take(&mut self.ac_display_locked);
+        if was_locked {
+            log::info!("AC display lock cleared — charger unplugged");
+        }
+        was_locked
+    }
+
+    /// Updates lock/override state for a power-source event and returns what
+    /// profile and refresh-rate actions the caller should take.
+    fn plan_power_source_change(
+        &mut self,
+        source: crate::power_supply::PowerSource,
+        is_initial: bool,
+        config: &crate::config::Config,
+    ) -> PowerSourcePlan {
+        // Unplugging always ends the AC display lock, even if auto-switching
+        // was disabled after the lock was taken.
+        let unlocked = source == crate::power_supply::PowerSource::Battery
+            && self.release_ac_display_lock();
+
+        if !config.auto_switch {
+            log::debug!("Auto-switching disabled, ignoring power source change to {:?}", source);
+            return PowerSourcePlan {
+                switch_to:         None,
+                reconcile_refresh: unlocked && !config.display_modes.enabled,
+                lock_ac_display:   false,
+            };
+        }
+
+        // A manual profile change before the initial power-supply reading
+        // arrived keeps that choice; on any real AC/Battery transition, a
+        // prior manual override ends at this power state change.
+        if self.auto_switch_manual_override {
+            self.auto_switch_manual_override = false;
+            if is_initial {
+                log::info!("manual override active — skipping initial auto-switch");
+                return PowerSourcePlan {
+                    switch_to:         None,
+                    reconcile_refresh: unlocked && !config.display_modes.enabled,
+                    lock_ac_display:   false,
+                };
+            }
+            log::info!(
+                "Manual override active, clearing it due to AC power change to {:?}",
+                source
+            );
+        }
+
+        let target_profile = match source {
+            crate::power_supply::PowerSource::AC => {
+                log::info!("AC adapter connected, auto-switching to Balanced profile");
+                Profile::Balanced
+            }
+            crate::power_supply::PowerSource::Battery => {
+                log::info!("On battery power, auto-switching to Battery profile");
+                Profile::Battery
+            }
+        };
+
+        // A profile that is already active is not applied again by
+        // `apply_profile(..., false)`, so its refresh rate (held back while on
+        // AC) has to be reconciled explicitly.
+        let already_active = self.power_profile == Some(target_profile);
+
+        PowerSourcePlan {
+            switch_to:         Some(target_profile),
+            reconcile_refresh: unlocked && already_active && !config.display_modes.enabled,
+            lock_ac_display:   target_profile == Profile::Balanced && !config.display_modes.enabled,
+        }
+    }
+
+    /// Apply the active profile's refresh rate when the rate on screen may not
+    /// match the profile (it was skipped while the AC display lock was held)
+    /// and `apply_profile` was a no-op because the profile was already active.
+    async fn apply_profile_refresh(&mut self) {
+        if let Some(hz) = self.profile_refresh_hz() {
+            let name = self.power_profile.map_or("active", Profile::name);
+            log::info!("Setting display refresh rate to {}Hz for {} profile", hz, name);
+            self.set_refresh_rate(hz, 0).await;
+        }
     }
 
     /// Sets the display refresh rate (off the async runtime). A failure that
@@ -405,7 +524,7 @@ impl PowerDaemon {
             // Compositors start at their own default mode (often the panel's
             // maximum rate), so a new session needs the profile's rate again.
             if session.is_some() && self.initial_set {
-                if let Some(hz) = self.profile_refresh_hz() {
+                if let Some(hz) = self.desired_refresh_hz() {
                     log::info!("Graphical session started; applying {}Hz refresh rate", hz);
                     // Give the compositor a moment to bring up its outputs.
                     self.pending_refresh = Some(PendingRefresh {
@@ -424,7 +543,7 @@ impl PowerDaemon {
 
         // The profile, the configuration or the AC display lock may have
         // changed since this was scheduled; a stale rate must not be applied.
-        if self.profile_refresh_hz() != Some(pending.hz) {
+        if self.desired_refresh_hz() != Some(pending.hz) {
             log::debug!("dropping stale {}Hz refresh-rate retry", pending.hz);
             self.pending_refresh = None;
             return None;
@@ -469,9 +588,11 @@ impl PowerDaemon {
 
         self.power_profile = Some(profile);
 
-        // Apply refresh rate if enabled. A newer profile supersedes any retry
-        // still pending from the previous one.
-        self.pending_refresh = None;
+        // Apply refresh rate if enabled. When not locked to AC, a newer profile
+        // supersedes any retry still pending from the previous one.
+        if !self.ac_display_locked {
+            self.pending_refresh = None;
+        }
         if refresh.enabled {
             let hz = match profile {
                 Profile::Battery => refresh.battery,
@@ -1273,9 +1394,10 @@ pub async fn daemon() -> anyhow::Result<()> {
     let term = signal(SignalKind::terminate()).unwrap();
     let signal_handling_fut = signal_handling(int, hup, term);
 
-    let daemon = PowerDaemon::new()?;
-    let graphics = daemon.graphics.clone();
-    let switch_in_progress = daemon.switch_in_progress.clone();
+    let _ = crate::config::reload();
+    let graphics = Arc::new(std::sync::Mutex::new(Graphics::new()?));
+    let switch_in_progress = Arc::new(AtomicBool::new(false));
+    let daemon = PowerDaemon::new(crate::display::session_fingerprint());
 
     let nvidia_exists = !graphics.lock().unwrap().nvidia.is_empty();
 
@@ -1409,19 +1531,26 @@ pub async fn daemon() -> anyhow::Result<()> {
     
     tokio::spawn(async move {
         log::info!("Power source change handler started, waiting for events...");
+        let mut initial_event = true;
         while let Some(source) = power_rx.recv().await {
+            let is_initial = std::mem::replace(&mut initial_event, false);
             log::info!("Received power source event: {:?}", source);
             let mut daemon = daemon_clone.lock().await;
             let config = crate::config::current();
-            
-            // Check if auto-switching is enabled
+
+            // Unplugging always ends the AC display lock, even when
+            // auto-switching was disabled after the lock was acquired.
+            let plan = daemon.plan_power_source_change(source, is_initial, &config);
+
             if !config.auto_switch {
-                log::debug!("Auto-switching disabled, ignoring power source change to {:?}", source);
+                if plan.reconcile_refresh {
+                    daemon.apply_profile_refresh().await;
+                }
                 continue;
             }
-            
+
             log::info!("Auto-switching is enabled, processing power source change to {:?}", source);
-            
+
             // (a) Display-mode switching is independent of profile switching.
             if config.display_modes.enabled {
                 log::info!("Display mode switching is enabled for AC power changes");
@@ -1441,9 +1570,6 @@ pub async fn daemon() -> anyhow::Result<()> {
                         }
                     }
                     crate::power_supply::PowerSource::Battery => {
-                        log::info!("On battery power, clearing AC display lock");
-                        daemon.ac_display_locked = false;
-                        log::info!("AC display lock cleared — charger unplugged");
                         if let Some(mode_spec) = &config.display_modes.battery_mode.clone() {
                             if let Err(e) = run_set_display_mode(mode_spec.clone()).await {
                                 log::error!("Failed to set battery display mode: {}", e);
@@ -1459,34 +1585,23 @@ pub async fn daemon() -> anyhow::Result<()> {
                 log::info!("Display mode switching disabled, using profile-based auto-switching");
             }
 
-            // (b) Profile switching — unless a manual override consumed this event.
-            // The display-mode handling above still runs, so a manual override only
-            // suppresses the automatic profile change for this one event.
-            if daemon.auto_switch_manual_override {
-                daemon.auto_switch_manual_override = false;
-                log::info!("manual override active — skipping this auto-switch");
+            // (b) Profile switching.
+            let Some(target_profile) = plan.switch_to else {
+                if plan.reconcile_refresh {
+                    daemon.apply_profile_refresh().await;
+                }
                 drop(daemon);
                 continue;
-            }
-
-            let target_profile = match source {
-                crate::power_supply::PowerSource::AC => {
-                    log::info!("AC adapter connected, auto-switching to Balanced profile");
-                    Profile::Balanced
-                }
-                crate::power_supply::PowerSource::Battery => {
-                    log::info!("On battery power, auto-switching to Battery profile");
-                    daemon.ac_display_locked = false;
-                    log::info!("AC display lock cleared — charger unplugged");
-                    Profile::Battery
-                }
             };
 
             let result = daemon.apply_profile(&context_clone, target_profile, false).await;
+            if plan.reconcile_refresh {
+                daemon.apply_profile_refresh().await;
+            }
 
             // Set the lock once the AC profile is active. Errors from single
             // parameters (e.g. ryzenadj) do not undo the switch itself.
-            if target_profile == Profile::Balanced {
+            if plan.lock_ac_display {
                 daemon.ac_display_locked = true;
                 log::info!("AC display lock set — refresh rate will not change until charger is unplugged");
             }
@@ -1533,6 +1648,9 @@ pub async fn daemon() -> anyhow::Result<()> {
             // so the new settings take effect immediately.
             if RELOAD.swap(false, Ordering::SeqCst) {
                 let mut daemon = system76_daemon.daemon.lock().await;
+                if !crate::config::current().auto_switch {
+                    daemon.release_ac_display_lock();
+                }
                 let profile = daemon.power_profile.unwrap_or(Profile::Balanced);
 
                 match daemon.apply_profile(&context, profile, true).await {
@@ -1586,4 +1704,157 @@ pub async fn daemon() -> anyhow::Result<()> {
 
 fn zbus_error_from_display<E: Display>(why: E) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(format!("{}", why))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Config, power_supply::PowerSource};
+
+    fn test_config() -> Config {
+        let mut cfg = Config::default();
+        cfg.auto_switch = true;
+        cfg.refresh_rate.enabled = true;
+        cfg.refresh_rate.battery = 60;
+        cfg.refresh_rate.balanced = 240;
+        cfg.refresh_rate.performance = 240;
+        cfg.display_modes.enabled = false;
+        cfg
+    }
+
+    #[test]
+    fn unplug_after_manual_switch_on_ac_clears_lock_and_switches_to_battery() {
+        let cfg = test_config();
+        let mut daemon = PowerDaemon::new(Some(1));
+        daemon.initial_set = true;
+
+        // Startup on AC -> Balanced, locks AC display.
+        let plan = daemon.plan_power_source_change(PowerSource::AC, true, &cfg);
+        assert_eq!(
+            plan,
+            PowerSourcePlan {
+                switch_to:         Some(Profile::Balanced),
+                reconcile_refresh: false,
+                lock_ac_display:   true,
+            }
+        );
+        daemon.power_profile = Some(Profile::Balanced);
+        daemon.ac_display_locked = plan.lock_ac_display;
+
+        // User manually switches to Battery and back to Balanced while on AC.
+        daemon.power_profile = Some(Profile::Battery);
+        daemon.auto_switch_manual_override = true;
+        daemon.power_profile = Some(Profile::Balanced);
+
+        // Unplugging must clear both the override and the AC display lock, and
+        // switch to Battery (not skip the transition).
+        let plan = daemon.plan_power_source_change(PowerSource::Battery, false, &cfg);
+        assert!(!daemon.ac_display_locked);
+        assert!(!daemon.auto_switch_manual_override);
+        assert_eq!(
+            plan,
+            PowerSourcePlan {
+                switch_to:         Some(Profile::Battery),
+                reconcile_refresh: false,
+                lock_ac_display:   false,
+            }
+        );
+    }
+
+    #[test]
+    fn unplug_while_battery_already_active_reconciles_refresh_rate() {
+        let cfg = test_config();
+        let mut daemon = PowerDaemon::new(Some(1));
+        daemon.initial_set = true;
+        daemon.ac_display_locked = true;
+        // User manually chose Battery while plugged in (screen stayed at 240Hz
+        // under the AC display lock).
+        daemon.power_profile = Some(Profile::Battery);
+        daemon.auto_switch_manual_override = true;
+
+        let plan = daemon.plan_power_source_change(PowerSource::Battery, false, &cfg);
+        assert!(!daemon.ac_display_locked);
+        assert_eq!(
+            plan,
+            PowerSourcePlan {
+                switch_to:         Some(Profile::Battery),
+                reconcile_refresh: true,
+                lock_ac_display:   false,
+            }
+        );
+        assert_eq!(daemon.profile_refresh_hz_with(&cfg), Some(60));
+    }
+
+    #[test]
+    fn unplug_with_auto_switch_disabled_still_releases_ac_lock_and_reconciles() {
+        let mut cfg = test_config();
+        let mut daemon = PowerDaemon::new(Some(1));
+        daemon.initial_set = true;
+        daemon.power_profile = Some(Profile::Battery);
+        daemon.ac_display_locked = true;
+
+        // Config reload disabled auto_switch while the lock was held on AC.
+        cfg.auto_switch = false;
+
+        let plan = daemon.plan_power_source_change(PowerSource::Battery, false, &cfg);
+        assert!(!daemon.ac_display_locked);
+        assert_eq!(
+            plan,
+            PowerSourcePlan {
+                switch_to:         None,
+                reconcile_refresh: true,
+                lock_ac_display:   false,
+            }
+        );
+        assert_eq!(daemon.profile_refresh_hz_with(&cfg), Some(60));
+    }
+
+    #[test]
+    fn manual_override_before_initial_reading_skips_only_initial_event() {
+        let cfg = test_config();
+        let mut daemon = PowerDaemon::new(Some(1));
+        daemon.initial_set = true;
+        daemon.power_profile = Some(Profile::Performance);
+        daemon.auto_switch_manual_override = true;
+
+        // Initial reading is skipped because a manual choice happened first.
+        let plan = daemon.plan_power_source_change(PowerSource::Battery, true, &cfg);
+        assert_eq!(
+            plan,
+            PowerSourcePlan {
+                switch_to:         None,
+                reconcile_refresh: false,
+                lock_ac_display:   false,
+            }
+        );
+        assert!(!daemon.auto_switch_manual_override);
+
+        // Subsequent plug-in event switches to Balanced normally.
+        let plan = daemon.plan_power_source_change(PowerSource::AC, false, &cfg);
+        assert_eq!(
+            plan,
+            PowerSourcePlan {
+                switch_to:         Some(Profile::Balanced),
+                reconcile_refresh: false,
+                lock_ac_display:   true,
+            }
+        );
+    }
+
+    #[test]
+    fn desired_refresh_hz_keeps_balanced_rate_while_ac_locked() {
+        let cfg = test_config();
+        let mut daemon = PowerDaemon::new(Some(1));
+        daemon.power_profile = Some(Profile::Battery);
+        daemon.ac_display_locked = true;
+
+        // Profile refresh is suppressed while locked, but desired_refresh_hz
+        // stays at the Balanced (AC) rate so pre-login retries succeed.
+        assert_eq!(daemon.profile_refresh_hz_with(&cfg), None);
+        assert_eq!(daemon.desired_refresh_hz_with(&cfg), Some(240));
+
+        daemon.release_ac_display_lock();
+        assert_eq!(daemon.profile_refresh_hz_with(&cfg), Some(60));
+        assert_eq!(daemon.desired_refresh_hz_with(&cfg), Some(60));
+    }
 }
